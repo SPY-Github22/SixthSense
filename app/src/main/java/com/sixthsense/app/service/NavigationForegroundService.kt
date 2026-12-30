@@ -1,0 +1,342 @@
+package com.sixthsense.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.os.Build
+import android.os.IBinder
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.camera.core.ImageProxy
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import com.sixthsense.app.MainActivity
+import com.sixthsense.app.R
+import com.sixthsense.app.core.config.AppConfig
+import com.sixthsense.app.core.model.HazardEvent
+import com.sixthsense.app.core.model.ImuState
+import com.sixthsense.app.core.model.SpatialZone
+import com.sixthsense.app.haptics.HapticController
+import com.sixthsense.app.haptics.HapticVocabulary
+import com.sixthsense.app.perception.CameraPipelineManager
+import com.sixthsense.app.perception.DepthEstimator
+import com.sixthsense.app.perception.FakeDepthEstimator
+import com.sixthsense.app.perception.FrameThrottlePolicy
+import com.sixthsense.app.perception.LiteRtDepthEstimator
+import com.sixthsense.app.perception.SpatialZoneAggregator
+import com.sixthsense.app.perception.YuvToRgbTensorConverter
+import com.sixthsense.app.sensors.AudioRoute
+import com.sixthsense.app.sensors.ImuFusionEngine
+import com.sixthsense.app.sensors.ProximityAudioRouter
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+data class NavigationTelemetry(
+    val isRunning: Boolean = false,
+    val fps: Float = 0f,
+    val latencyMs: Float = 0f,
+    val imuState: ImuState = ImuState(),
+    val zoneDistancesM: Map<SpatialZone, Float> = SpatialZone.entries.associateWith { Float.POSITIVE_INFINITY },
+    val activeHazard: HazardEvent? = null,
+    val audioRoute: AudioRoute = AudioRoute.HELD_PRIVATE,
+    val usingFallbackModel: Boolean = false
+)
+
+/**
+ * Persistent foreground service (camera|microphone) owning the continuous Layer 1 safety loop
+ * so haptic spatial navigation survives screen lock and pocket dimming.
+ */
+class NavigationForegroundService : Service(), LifecycleOwner {
+
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    override val lifecycle: Lifecycle
+        get() = lifecycleRegistry
+
+    private lateinit var imuFusionEngine: ImuFusionEngine
+    private lateinit var hapticController: HapticController
+    private lateinit var proximityRouter: ProximityAudioRouter
+    private lateinit var depthEstimator: DepthEstimator
+    private lateinit var zoneAggregator: SpatialZoneAggregator
+    private lateinit var yuvConverter: YuvToRgbTensorConverter
+    private lateinit var cameraPipeline: CameraPipelineManager
+
+    private var rgbBuffer: FloatArray = FloatArray(0)
+    private var yPlaneBuf: ByteArray = ByteArray(0)
+    private var uPlaneBuf: ByteArray = ByteArray(0)
+    private var vPlaneBuf: ByteArray = ByteArray(0)
+    private var lastFrameTimeNs: Long = 0L
+    private var lastJpegSnapshotMs: Long = 0L
+    private var usingFallbackModel: Boolean = false
+    private var isStarted: Boolean = false
+
+    override fun onCreate() {
+        super.onCreate()
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        createNotificationChannel()
+
+        val vibrator = resolveVibrator(this)
+        hapticController = HapticController(vibrator, HapticVocabulary(vibrator))
+        imuFusionEngine = ImuFusionEngine(this)
+        proximityRouter = ProximityAudioRouter.create(this)
+        zoneAggregator = SpatialZoneAggregator()
+        yuvConverter = YuvToRgbTensorConverter(
+            targetWidth = LiteRtDepthEstimator.DEFAULT_DEPTH_WIDTH,
+            targetHeight = LiteRtDepthEstimator.DEFAULT_DEPTH_HEIGHT
+        )
+        rgbBuffer = FloatArray(yuvConverter.expectedBufferSize)
+
+        val modelFile = File(File(filesDir, AppConfig.MODELS_DIR_NAME), AppConfig.DEPTH_MODEL_FILENAME)
+        depthEstimator = initDepthEstimatorWithDevFallback(modelFile)
+
+        cameraPipeline = CameraPipelineManager(
+            throttlePolicy = FrameThrottlePolicy(),
+            imuStateProvider = { imuFusionEngine.imuState.value },
+            onFrame = { imageProxy, imu -> processCameraFrame(imageProxy, imu) }
+        )
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == AppConfig.ACTION_STOP_SERVICE) {
+            stopNavigationAndSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!isStarted) {
+            isStarted = true
+            startAsForeground()
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            imuFusionEngine.start()
+            proximityRouter.start()
+            cameraPipeline.start(this, this)
+            _telemetry.value = _telemetry.value.copy(
+                isRunning = true,
+                usingFallbackModel = usingFallbackModel,
+                audioRoute = proximityRouter.currentRoute.value
+            )
+        }
+        return START_STICKY
+    }
+
+    private fun startAsForeground() {
+        val notification = buildNotification()
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, AppConfig.FGS_NOTIFICATION_ID, notification, fgsType)
+    }
+
+    private fun processCameraFrame(imageProxy: ImageProxy, imuState: ImuState) {
+        val startNs = System.nanoTime()
+
+        val yPlane = imageProxy.planes[0]
+        val uPlane = imageProxy.planes[1]
+        val vPlane = imageProxy.planes[2]
+
+        yPlaneBuf = copyPlane(yPlane, yPlaneBuf)
+        uPlaneBuf = copyPlane(uPlane, uPlaneBuf)
+        vPlaneBuf = copyPlane(vPlane, vPlaneBuf)
+
+        yuvConverter.convertToFloatRgb(
+            yPlane = yPlaneBuf,
+            uPlane = uPlaneBuf,
+            vPlane = vPlaneBuf,
+            srcWidth = imageProxy.width,
+            srcHeight = imageProxy.height,
+            yRowStride = yPlane.rowStride,
+            uvRowStride = uPlane.rowStride,
+            uvPixelStride = uPlane.pixelStride,
+            outBuffer = rgbBuffer
+        )
+
+        val depthFrame = depthEstimator.estimate(rgbBuffer, startNs)
+        val aggregation = zoneAggregator.process(depthFrame, imuState)
+        val dispatched = hapticController.dispatchHighestPriority(aggregation.hazards, imuState)
+
+        val nowMs = startNs / 1_000_000L
+        if (nowMs - lastJpegSnapshotMs >= 500L) {
+            lastJpegSnapshotMs = nowMs
+            encodeSnapshotJpeg(yPlaneBuf, uPlaneBuf, vPlaneBuf, imageProxy.width, imageProxy.height)?.let { bytes ->
+                _latestFrameJpeg.value = bytes
+            }
+        }
+
+        val endNs = System.nanoTime()
+        val latencyMs = (endNs - startNs) / 1_000_000f
+        val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
+            1_000_000_000f / (endNs - lastFrameTimeNs).toFloat()
+        } else {
+            0f
+        }
+        lastFrameTimeNs = endNs
+
+        _telemetry.value = NavigationTelemetry(
+            isRunning = true,
+            fps = fps,
+            latencyMs = latencyMs,
+            imuState = imuState,
+            zoneDistancesM = aggregation.zoneDistancesM,
+            activeHazard = dispatched ?: aggregation.hazards.firstOrNull(),
+            audioRoute = proximityRouter.currentRoute.value,
+            usingFallbackModel = usingFallbackModel
+        )
+    }
+
+    private fun initDepthEstimatorWithDevFallback(modelFile: File): DepthEstimator {
+        val real = LiteRtDepthEstimator(modelFile)
+        return try {
+            real.initialize()
+            usingFallbackModel = false
+            real
+        } catch (_: Throwable) {
+            usingFallbackModel = true
+            FakeDepthEstimator().apply { initialize() }
+        }
+    }
+
+    private fun copyPlane(plane: ImageProxy.PlaneProxy, reuse: ByteArray): ByteArray {
+        val buf = plane.buffer
+        val size = buf.remaining()
+        val out = if (reuse.size >= size) reuse else ByteArray(size)
+        buf.rewind()
+        buf.get(out, 0, size)
+        return out
+    }
+
+    private fun encodeSnapshotJpeg(y: ByteArray, u: ByteArray, v: ByteArray, width: Int, height: Int): ByteArray? {
+        return try {
+            val nv21 = ByteArray(width * height + (width * height) / 2)
+            val yLen = minOf(y.size, width * height)
+            System.arraycopy(y, 0, nv21, 0, yLen)
+            var offset = width * height
+            val uvPairs = minOf(u.size, v.size, (width * height) / 4)
+            for (i in 0 until uvPairs) {
+                nv21[offset++] = v[i]
+                nv21[offset++] = u[i]
+            }
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+            ByteArrayOutputStream().use { baos ->
+                yuvImage.compressToJpeg(Rect(0, 0, width, height), 75, baos)
+                baos.toByteArray()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun stopNavigationAndSelf() {
+        if (isStarted) {
+            isStarted = false
+            cameraPipeline.stop()
+            imuFusionEngine.stop()
+            proximityRouter.stop()
+            hapticController.cancel()
+        }
+        _telemetry.value = _telemetry.value.copy(isRunning = false, activeHazard = null, fps = 0f)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (isStarted) {
+            cameraPipeline.stop()
+            imuFusionEngine.stop()
+            proximityRouter.stop()
+            hapticController.cancel()
+            isStarted = false
+        }
+        depthEstimator.close()
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        _telemetry.value = _telemetry.value.copy(isRunning = false, activeHazard = null, fps = 0f)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            AppConfig.FGS_CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, NavigationForegroundService::class.java).apply {
+                action = AppConfig.ACTION_STOP_SERVICE
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, AppConfig.FGS_CHANNEL_ID)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text))
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_media_pause, getString(R.string.action_stop), stopIntent)
+            .build()
+    }
+
+    private fun resolveVibrator(context: Context): Vibrator {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            manager.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+    }
+
+    companion object {
+        private val _telemetry = MutableStateFlow(NavigationTelemetry())
+        val telemetry: StateFlow<NavigationTelemetry> = _telemetry.asStateFlow()
+
+        private val _latestFrameJpeg = MutableStateFlow<ByteArray?>(null)
+        val latestFrameJpeg: StateFlow<ByteArray?> = _latestFrameJpeg.asStateFlow()
+
+        fun startService(context: Context) {
+            val intent = Intent(context, NavigationForegroundService::class.java)
+            context.startForegroundService(intent)
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, NavigationForegroundService::class.java).apply {
+                action = AppConfig.ACTION_STOP_SERVICE
+            }
+            context.startService(intent)
+        }
+    }
+}

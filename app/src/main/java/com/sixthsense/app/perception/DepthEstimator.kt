@@ -1,0 +1,154 @@
+package com.sixthsense.app.perception
+
+import com.google.ai.edge.litert.Accelerator
+import com.google.ai.edge.litert.CompiledModel
+import com.google.ai.edge.litert.TensorBuffer
+import com.sixthsense.app.core.model.DepthFrame
+import java.io.Closeable
+import java.io.File
+
+/**
+ * Abstraction over LiteRT CompiledModel so GPU->CPU fallback and buffer reuse
+ * can be verified in pure JVM unit tests without native device libraries.
+ */
+interface CompiledModelHandle : Closeable {
+    val accelerator: Accelerator
+    fun createInputBufferCount(): Int
+    fun createOutputBufferCount(): Int
+    fun runFloat(input: FloatArray): FloatArray
+}
+
+interface CompiledModelLoader {
+    fun load(modelPath: String, accelerator: Accelerator): CompiledModelHandle
+}
+
+class LiteRtCompiledModelLoader : CompiledModelLoader {
+    override fun load(modelPath: String, accelerator: Accelerator): CompiledModelHandle {
+        val options = CompiledModel.Options(accelerator)
+        val model = CompiledModel.create(modelPath, options)
+        val inputBuffers: List<TensorBuffer> = model.createInputBuffers()
+        val outputBuffers: List<TensorBuffer> = model.createOutputBuffers()
+        return object : CompiledModelHandle {
+            override val accelerator: Accelerator = accelerator
+
+            override fun createInputBufferCount(): Int = inputBuffers.size
+
+            override fun createOutputBufferCount(): Int = outputBuffers.size
+
+            override fun runFloat(input: FloatArray): FloatArray {
+                inputBuffers[0].writeFloat(input)
+                model.run(inputBuffers, outputBuffers)
+                return outputBuffers[0].readFloat()
+            }
+
+            override fun close() {
+                inputBuffers.forEach { it.close() }
+                outputBuffers.forEach { it.close() }
+                model.close()
+            }
+        }
+    }
+}
+
+interface DepthEstimator : Closeable {
+    val isReady: Boolean
+    val activeAccelerator: Accelerator?
+    fun initialize()
+    fun estimate(rgbInput: FloatArray, timestampNs: Long): DepthFrame
+}
+
+/**
+ * LiteRT 2.5.0 CompiledModel monocular depth estimator.
+ * Attempts GPU acceleration first with automatic logged fallback to CPU.
+ * Pre-allocates and reuses input/output buffers once during initialization.
+ */
+class LiteRtDepthEstimator(
+    private val modelFile: File,
+    val outputWidth: Int = DEFAULT_DEPTH_WIDTH,
+    val outputHeight: Int = DEFAULT_DEPTH_HEIGHT,
+    private val modelLoader: CompiledModelLoader = LiteRtCompiledModelLoader(),
+    private val logger: (String) -> Unit = {}
+) : DepthEstimator {
+
+    private var modelHandle: CompiledModelHandle? = null
+    private val reusableDepthMeters = FloatArray(outputWidth * outputHeight)
+
+    override val isReady: Boolean
+        get() = modelHandle != null
+
+    override val activeAccelerator: Accelerator?
+        get() = modelHandle?.accelerator
+
+    override fun initialize() {
+        if (modelHandle != null) return
+        if (!modelFile.exists()) {
+            throw ModelMissingException(modelFile.absolutePath)
+        }
+
+        val handle = try {
+            logger("Attempting LiteRT depth model initialization with GPU accelerator")
+            modelLoader.load(modelFile.absolutePath, Accelerator.GPU)
+        } catch (gpuError: Throwable) {
+            logger("GPU depth delegate unavailable (${gpuError.message}); falling back to CPU")
+            modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
+        }
+        modelHandle = handle
+        logger("DepthEstimator ready on ${handle.accelerator}")
+    }
+
+    override fun estimate(rgbInput: FloatArray, timestampNs: Long): DepthFrame {
+        val handle = checkNotNull(modelHandle) { "DepthEstimator must be initialized before estimate()" }
+        val raw = handle.runFloat(rgbInput)
+        val copyLen = minOf(raw.size, reusableDepthMeters.size)
+        System.arraycopy(raw, 0, reusableDepthMeters, 0, copyLen)
+        return DepthFrame(
+            width = outputWidth,
+            height = outputHeight,
+            meters = reusableDepthMeters,
+            timestampNs = timestampNs
+        )
+    }
+
+    override fun close() {
+        modelHandle?.close()
+        modelHandle = null
+    }
+
+    companion object {
+        const val DEFAULT_DEPTH_WIDTH = 64
+        const val DEFAULT_DEPTH_HEIGHT = 48
+    }
+}
+
+/**
+ * Deterministic stub depth estimator for unit tests and dev preview without .tflite weights.
+ */
+class FakeDepthEstimator(
+    private val outputWidth: Int = LiteRtDepthEstimator.DEFAULT_DEPTH_WIDTH,
+    private val outputHeight: Int = LiteRtDepthEstimator.DEFAULT_DEPTH_HEIGHT,
+    private val defaultDepthM: Float = 3.5f
+) : DepthEstimator {
+    private val buffer = FloatArray(outputWidth * outputHeight) { defaultDepthM }
+    override var isReady: Boolean = false
+        private set
+    override val activeAccelerator: Accelerator = Accelerator.CPU
+
+    var nextDepthM: Float
+        get() = buffer.firstOrNull() ?: defaultDepthM
+        set(value) {
+            buffer.fill(value)
+        }
+
+    override fun initialize() {
+        isReady = true
+    }
+
+    override fun estimate(rgbInput: FloatArray, timestampNs: Long): DepthFrame {
+        check(isReady) { "FakeDepthEstimator not initialized" }
+        return DepthFrame(outputWidth, outputHeight, buffer, timestampNs)
+    }
+
+    override fun close() {
+        isReady = false
+    }
+}

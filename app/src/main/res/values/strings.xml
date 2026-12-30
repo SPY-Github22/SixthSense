@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SixthSense</string>
+    <string name="notification_channel_name">Spatial Navigation</string>
+    <string name="notification_channel_desc">Active offline spatial hazard monitoring</string>
+    <string name="notification_title">SixthSense Active</string>
+    <string name="notification_text">Offline haptic navigation is monitoring your path.</string>
+    <string name="action_stop">Stop SixthSense</string>
+</resources>
