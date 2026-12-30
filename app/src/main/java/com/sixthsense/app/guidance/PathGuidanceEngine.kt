@@ -40,7 +40,7 @@ class PathGuidanceEngine(
     private val tieBreakToleranceM: Float = 0.4f,
     private val goalTurnThresholdDeg: Float = 25f,
     private val arrivalRadiusM: Float = 3.0f,
-    private val criticalRepeatMs: Long = 2_500L,
+    private val criticalRepeatMs: Long = 5_000L,
     private val obstacleRepeatMs: Long = 3_500L,
     private val goalTurnRepeatMs: Long = 5_000L,
     private val clearReassuranceMs: Long = 8_000L

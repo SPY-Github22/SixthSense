@@ -159,7 +159,11 @@ class SpatialZoneAggregator(
         endY: Int,
         pitchDeg: Float
     ): Float {
-        if (abs(pitchDeg) < MIN_PITCH_FOR_GROUND_CHECK_DEG) return 0f
+        // Guard: ignore near-horizontal (<5 deg) and upright portrait phone holds (>55 deg where
+        // ImuFilterCore measures +70..+90 deg from Z-axis gravity while the rear camera faces forward).
+        if (abs(pitchDeg) < MIN_PITCH_FOR_GROUND_CHECK_DEG || abs(pitchDeg) > MAX_PITCH_FOR_GROUND_CHECK_DEG) {
+            return 0f
+        }
 
         scratchSamples.clear()
         for (y in startY until endY) {
@@ -175,7 +179,8 @@ class SpatialZoneAggregator(
         }
         if (scratchSamples.isEmpty()) return 0f
         scratchSamples.sort()
-        val idx = ((scratchSamples.size - 1) * 0.90f).toInt().coerceIn(0, scratchSamples.lastIndex)
+        // Use median (50th percentile) so a few far background pixels don't false-trigger DROP_OFF.
+        val idx = (scratchSamples.size / 2).coerceIn(0, scratchSamples.lastIndex)
         return scratchSamples[idx]
     }
 
@@ -234,5 +239,6 @@ class SpatialZoneAggregator(
         const val DEFAULT_HALF_VERTICAL_FOV_DEG: Float = 28f
         private const val MIN_DEPRESSION_ANGLE_DEG: Float = 5f
         private const val MIN_PITCH_FOR_GROUND_CHECK_DEG: Float = 5f
+        private const val MAX_PITCH_FOR_GROUND_CHECK_DEG: Float = 55f
     }
 }

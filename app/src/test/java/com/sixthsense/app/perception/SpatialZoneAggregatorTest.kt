@@ -116,4 +116,20 @@ class SpatialZoneAggregatorTest {
         assertTrue("Expected CENTER OBSTACLE hazard", centerHazard != null && centerHazard.type == HazardType.OBSTACLE)
         assertEquals(0.85f, centerHazard!!.distanceM, 0.01f)
     }
+
+    @Test
+    fun uprightPortraitChestHoldDoesNotFalseTriggerDropOff() {
+        val aggregator = SpatialZoneAggregator()
+        // Real portrait phone hold: gravity along +Y yields pitchDeg ~ +82 deg in ImuFilterCore
+        val uprightImu = ImuState(pitchDeg = 82f)
+        val roomDepth = buildDepthFrame(fill = 3.2f)
+
+        var result = aggregator.process(roomDepth, uprightImu)
+        repeat(4) { result = aggregator.process(roomDepth, uprightImu) }
+
+        assertFalse(
+            "Upright portrait hold (pitch=+82°) must NOT false-trigger DROP_OFF, got ${result.hazards}",
+            result.hazards.any { it.type == HazardType.DROP_OFF }
+        )
+    }
 }
