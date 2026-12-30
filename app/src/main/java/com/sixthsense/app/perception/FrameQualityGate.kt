@@ -32,6 +32,7 @@ class FrameQualityGate(
     private val tooDarkMeanThreshold: Float = 32f,
     private val tooDarkStdThreshold: Float = 14f,
     private val confirmBlockedFrames: Int = 2,
+    private val confirmFlatBlockedFrames: Int = 3,
     private val confirmClearFrames: Int = 2
 ) {
     private val sampleCount = gridWidth * gridHeight
@@ -101,7 +102,12 @@ class FrameQualityGate(
             goodStreak = 0
             badStreak++
             val instantTrigger = rawQuality == FrameQuality.BLOCKED && meanF < instantDarkMeanThreshold
-            if (instantTrigger || badStreak >= confirmBlockedFrames) {
+            val requiredFrames = if (rawQuality == FrameQuality.BLOCKED && meanF >= blockedDarkMeanThreshold) {
+                confirmFlatBlockedFrames
+            } else {
+                confirmBlockedFrames
+            }
+            if (instantTrigger || badStreak >= requiredFrames) {
                 currentQuality = rawQuality
             }
         }

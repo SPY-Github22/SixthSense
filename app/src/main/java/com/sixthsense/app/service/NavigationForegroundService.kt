@@ -169,7 +169,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         hazardFusionEngine = HazardFusionEngine()
         clearancePlanner = LateralClearancePlanner()
         pathGuidanceEngine = PathGuidanceEngine(
-            minGlobalSpokenGapMs = 1_800L,
+            minGlobalSpokenGapMs = 2_200L,
+            obstacleRepeatMs = 4_200L,
             minConfirmCount = 2,
             headAlertDistanceM = 1.35f,
             avoidOverheadWhenClear = true,
@@ -477,16 +478,40 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                     val medianRaw = samples[sCount / 2]
                     lastLowerZoneMedianRaw = medianRaw
                     if (!autoCalibratedMiDaS && medianRaw > 20f && qualityResult.stdY >= 14f) {
-                        val scale = 2.8f * (medianRaw + depthEstimatorLocal.calibrator.epsilon)
+                        // Calibrate strictly against the LOWER-ZONE ground band (y=75..95%, x=25..75%)
+                        // mapped to ~2.18 m (1.15m / sin(32°)) instead of biasing the foreground 2x too close
+                        // with the whole-frame wall/sky median!
+                        val sideLen = kotlin.math.sqrt(raw.size.toDouble()).toInt().coerceAtLeast(1)
+                        val lowerSamples = mutableListOf<Float>()
+                        if (sideLen * sideLen == raw.size && sideLen >= 16) {
+                            val y0 = (sideLen * 0.75f).toInt()
+                            val y1 = (sideLen * 0.95f).toInt().coerceAtLeast(y0 + 1)
+                            val x0 = (sideLen * 0.25f).toInt()
+                            val x1 = (sideLen * 0.75f).toInt().coerceAtLeast(x0 + 1)
+                            for (ry in y0 until y1 step 2) {
+                                val rowOff = ry * sideLen
+                                for (rx in x0 until x1 step 2) {
+                                    val v = raw[rowOff + rx]
+                                    if (v.isFinite() && v > 0f) lowerSamples.add(v)
+                                }
+                            }
+                        }
+                        val calDisparity = if (lowerSamples.size >= 16) {
+                            lowerSamples.sort()
+                            lowerSamples[lowerSamples.size / 2]
+                        } else {
+                            medianRaw
+                        }
+                        lastLowerZoneMedianRaw = calDisparity
                         depthEstimatorLocal.calibrator.calibrateFromGroundPlane(
-                            lowerZoneMedianDisparity = medianRaw,
-                            pitchDeg = -24f,
+                            lowerZoneMedianDisparity = calDisparity,
+                            pitchDeg = -32f,
                             holdHeightMeters = 1.15f
                         )
                         Log.i(
                             TAG,
-                            "Auto-calibrated MiDaS scale=${depthEstimatorLocal.calibrator.scale} " +
-                                "(fallback=$scale, raw min=$minRaw med=$medianRaw max=$maxRaw)"
+                            "Auto-calibrated MiDaS lower-ground scale=${depthEstimatorLocal.calibrator.scale} " +
+                                "(lowerMed=$calDisparity, fullMed=$medianRaw, raw min=$minRaw max=$maxRaw)"
                         )
                         autoCalibratedMiDaS = true
                     }

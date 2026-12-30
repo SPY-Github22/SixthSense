@@ -29,7 +29,7 @@ class FrameQualityGateTest {
 
     @Test
     fun uniformSkinOrPalmFlushAgainstLensTriggersBlockedAfterConfirm() {
-        val gate = FrameQualityGate(confirmBlockedFrames = 2, confirmClearFrames = 2)
+        val gate = FrameQualityGate(confirmBlockedFrames = 2, confirmFlatBlockedFrames = 3, confirmClearFrames = 2)
         // Bright pinkish-brown uniform palm (luma ~135, tiny +/-2 noise)
         val palm = ByteArray(64 * 48) { idx -> (133 + (idx % 5)).toByte() }
 
@@ -38,7 +38,10 @@ class FrameQualityGateTest {
         assertEquals("First flat frame should wait for confirm", FrameQuality.GOOD, first.quality)
 
         val second = gate.evaluate(palm, 64, 48)
-        assertEquals(FrameQuality.BLOCKED, second.quality)
+        assertEquals("Brief 2-frame swipe should not false-trigger BLOCKED", FrameQuality.GOOD, second.quality)
+
+        val third = gate.evaluate(palm, 64, 48)
+        assertEquals(FrameQuality.BLOCKED, third.quality)
     }
 
     @Test

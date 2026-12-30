@@ -108,7 +108,8 @@ class RealRoadReplayTest {
         val fusionEngine = HazardFusionEngine()
         val clearancePlanner = LateralClearancePlanner()
         val guidanceEngine = PathGuidanceEngine(
-            minGlobalSpokenGapMs = 1_800L,
+            minGlobalSpokenGapMs = 2_200L,
+            obstacleRepeatMs = 4_200L,
             minConfirmCount = 2,
             headAlertDistanceM = 1.35f,
             avoidOverheadWhenClear = true,

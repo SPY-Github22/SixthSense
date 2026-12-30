@@ -99,6 +99,30 @@ class PrecisionGuidanceTest {
     }
 
     @Test
+    fun closeObstacleUsesConciseUrgentPhrasingAndFiltersIndoorHallucinations() {
+        val guidance = PathGuidanceEngine()
+        val walking = ImuState(isStationary = false)
+        val fakeBed = DetectedObstacle(
+            zone = SpatialZone.CENTER,
+            label = "bed",
+            confidence = 0.75f,
+            classId = 64,
+            boundingBox = BoundingBox(0.30f, 0.30f, 0.80f, 0.70f)
+        )
+        val inst = guidance.evaluate(
+            zoneDistancesM = zones(left = 1.4f, center = 1.1f, right = 2.8f),
+            hazards = emptyList(),
+            imuState = walking,
+            timestampMs = 1_000L,
+            detectedObstacles = listOf(fakeBed)
+        )
+        assertEquals(SteeringAction.STEP_RIGHT, inst.action)
+        val words = inst.spokenText.split(Regex("\\s+")).count { it.isNotBlank() }
+        assertTrue("Expected outdoor fallback 'Obstacle' (not 'Bed') in '${inst.spokenText}'", inst.spokenText.contains("Obstacle") && !inst.spokenText.contains("Bed", ignoreCase = true))
+        assertTrue("Expected concise urgent phrasing <= 10 words, got $words: '${inst.spokenText}'", words <= 10)
+    }
+
+    @Test
     fun cameraBlockedAndTooDarkPreemptStationaryAndRandomGuidance() {
         val guidance = PathGuidanceEngine(minGlobalSpokenGapMs = 1_800L, minConfirmCount = 2)
         val stationary = ImuState(isStationary = true)

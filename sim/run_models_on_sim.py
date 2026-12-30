@@ -264,12 +264,19 @@ def main():
         min_raw = float(valid_disp.min()) if valid_disp.size > 0 else 0.0
         max_raw = float(valid_disp.max()) if valid_disp.size > 0 else 0.0
 
-        # Exact mirror of NavigationForegroundService autoCalibratedMiDaS logic
+        # Exact mirror of NavigationForegroundService lower-ground autoCalibratedMiDaS logic
         if not auto_calibrated and is_quality_good and med_raw > 20.0 and std_y >= 14.0:
-            expected_ground = 1.15 / math.sin(math.radians(24.0))
-            cal_scale = expected_ground * (med_raw + DEFAULT_EPSILON)
+            lower_band = raw_disp[192:243, 64:192]
+            valid_low = lower_band[np.isfinite(lower_band) & (lower_band > 0)]
+            cal_disp = float(np.median(valid_low)) if valid_low.size >= 16 else med_raw
+            expected_ground = 1.15 / math.sin(math.radians(32.0))
+            cal_scale = expected_ground * (cal_disp + DEFAULT_EPSILON)
             auto_calibrated = True
-            print(f"[CAL] Auto-calibrated MiDaS on frame {f}: med_raw={med_raw:.1f} -> scale={cal_scale:.1f}", flush=True)
+            print(
+                f"[CAL] Auto-calibrated MiDaS lower-ground on frame {f}: "
+                f"low_med={cal_disp:.1f} (full_med={med_raw:.1f}) -> scale={cal_scale:.1f}",
+                flush=True,
+            )
 
         pred_m = np.where(
             np.isfinite(raw_disp) & (raw_disp > 0),
@@ -296,7 +303,8 @@ def main():
             if not math.isfinite(sc) or sc < args.conf:
                 continue
             ymin, xmin, ymax, xmax = [float(np.clip(v, 0.0, 1.0)) for v in boxes[i]]
-            if xmax - xmin <= 0.01 or ymax - ymin <= 0.01:
+            bw, bh = xmax - xmin, ymax - ymin
+            if bw <= 0.01 or bh <= 0.01 or (bw * bh) > 0.72:
                 continue
             cid = int(classes[i])
             label = COCO_LABELS.get(cid, f"object_{cid}")

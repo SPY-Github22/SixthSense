@@ -162,6 +162,16 @@ class LiteRtObstacleDetector(
             "person", "bicycle", "motorcycle", "car", "bus", "truck", "cow"
         )
 
+        /** Real-world outdoor street classes safe to speak verbatim (excludes indoor hallucinations like bed/toilet). */
+        val OUTDOOR_NAV_LABELS: Set<String> = setOf(
+            "person", "bicycle", "car", "motorcycle", "bus", "train", "truck",
+            "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+            "cat", "dog", "cow", "backpack", "umbrella", "handbag", "suitcase",
+            "chair", "potted plant"
+        )
+
+        const val MAX_BOX_AREA_FRACTION: Float = 0.72f
+
         /**
          * Parses standard SSD-MobileNet / EfficientDet-Lite0 flat output tensors:
          * - [boxes]: `[ymin, xmin, ymax, xmax]` * N normalized to `[0, 1]`
@@ -188,6 +198,8 @@ class LiteRtObstacleDetector(
                     xmax = boxes[base + 3]
                 ).clamped()
                 if (box.width <= 0.01f || box.height <= 0.01f) continue
+                // Reject impossible full-frame hallucinations (e.g., sidewalk+walls mislabeled "bed 55%")
+                if (box.width * box.height > MAX_BOX_AREA_FRACTION) continue
 
                 val classId = classes[i].toInt()
                 val label = COCO_LABELS[classId] ?: "object_$classId"
