@@ -1,6 +1,8 @@
 package com.sixthsense.app.haptics
 
+import android.os.Build
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.Vibrator
 import com.sixthsense.app.core.config.AppConfig
 import com.sixthsense.app.core.model.HazardEvent
@@ -59,14 +61,30 @@ class HapticController(
         }
 
         val isCriticalPreemption = priority >= PRIORITY_HEAD_HEIGHT && priority > lastPriority
-        if (elapsedSinceLast < cooldownMs && !isCriticalPreemption) {
+        val minEffectiveCooldown = if (lastPriority >= PRIORITY_DROP_OFF && priority == lastPriority) {
+            maxOf(cooldownMs, 380L)
+        } else {
+            cooldownMs
+        }
+        if (elapsedSinceLast < minEffectiveCooldown && !isCriticalPreemption) {
             return DispatchOutcome(null, SuppressionReason.COOLDOWN)
         }
 
-        vibrator.vibrate(pattern.effect)
+        vibrateWithAccessibilityUsage(pattern.effect)
         lastPulseTimeMs = nowMs
         lastPriority = priority
         return DispatchOutcome(event, SuppressionReason.NONE)
+    }
+
+    private fun vibrateWithAccessibilityUsage(effect: android.os.VibrationEffect) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val attrs = VibrationAttributes.Builder()
+                .setUsage(VibrationAttributes.USAGE_ACCESSIBILITY)
+                .build()
+            vibrator.vibrate(effect, attrs)
+        } else {
+            vibrator.vibrate(effect)
+        }
     }
 
     fun dispatchHighestPriority(events: List<HazardEvent>, imuState: ImuState): HazardEvent? =

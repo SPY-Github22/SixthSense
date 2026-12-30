@@ -33,7 +33,7 @@ object AppConfig {
 
     // Haptics
     const val HAPTIC_COOLDOWN_MS: Long = 250L
-    const val HAPTIC_MIN_SCALE: Float = 0.35f
+    const val HAPTIC_MIN_SCALE: Float = 0.60f
     const val HAPTIC_MAX_SCALE: Float = 1.0f
 
     // Proximity & Private Audio

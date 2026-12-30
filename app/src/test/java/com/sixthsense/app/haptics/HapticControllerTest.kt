@@ -1,6 +1,7 @@
 package com.sixthsense.app.haptics
 
 import android.os.Build
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import com.sixthsense.app.core.model.HazardEvent
@@ -52,7 +53,7 @@ class HapticControllerTest {
         nowMs = 370L
         assertTrue(controller.dispatch(HazardEvent(SpatialZone.LEFT, HazardType.OBSTACLE, 1.5f, 0.9f, 3L), walking))
 
-        verify(exactly = 3) { vibrator.vibrate(any<VibrationEffect>()) }
+        verify(exactly = 3) { vibrator.vibrate(any<VibrationEffect>(), any<VibrationAttributes>()) }
     }
 
     @Test
@@ -74,6 +75,6 @@ class HapticControllerTest {
         assertFalse(controller.dispatch(HazardEvent(SpatialZone.CENTER, HazardType.OBSTACLE, 1.0f, 0.9f, 2L), stationary))
         assertTrue(controller.dispatch(HazardEvent(SpatialZone.UPPER_HEAD, HazardType.HEAD_HEIGHT, 1.0f, 0.95f, 3L), stationary))
 
-        verify(exactly = 1) { vibrator.vibrate(any<VibrationEffect>()) }
+        verify(exactly = 1) { vibrator.vibrate(any<VibrationEffect>(), any<VibrationAttributes>()) }
     }
 }

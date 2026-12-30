@@ -29,6 +29,11 @@ import com.sixthsense.app.core.config.AppConfig
 import com.sixthsense.app.core.model.HazardEvent
 import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
+import com.sixthsense.app.guidance.CompassGeoMath
+import com.sixthsense.app.guidance.GuidanceInstruction
+import com.sixthsense.app.guidance.NavigationGoal
+import com.sixthsense.app.guidance.PathGuidanceEngine
+import com.sixthsense.app.guidance.SteeringAction
 import com.sixthsense.app.haptics.HapticController
 import com.sixthsense.app.haptics.HapticVocabulary
 import com.sixthsense.app.perception.CameraPipelineManager
@@ -46,10 +51,14 @@ import com.sixthsense.app.perception.SpatialZoneAggregator
 import com.sixthsense.app.perception.YuvToRgbTensorConverter
 import com.sixthsense.app.reasoning.SherpaOnnxLoader
 import com.sixthsense.app.sensors.AudioRoute
+import com.sixthsense.app.sensors.HeadingTracker
 import com.sixthsense.app.sensors.ImuFusionEngine
 import com.sixthsense.app.sensors.ProximityAudioRouter
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -71,6 +80,10 @@ data class NavigationTelemetry(
     val calibrationScale: Float = DepthCalibrator.DEFAULT_SCALE,
     val suppressionReason: String = "NO_HAZARD",
     val bypassStationaryGate: Boolean = false,
+    val headingDeg: Float = 0f,
+    val guidanceAction: SteeringAction = SteeringAction.HOLD_STATIONARY,
+    val guidanceText: String = "Tap Start Navigation to begin.",
+    val activeGoalLabel: String? = null,
     val lastError: String? = null
 )
 
@@ -91,6 +104,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
     private lateinit var vibrator: Vibrator
     private lateinit var imuFusionEngine: ImuFusionEngine
+    private lateinit var headingTracker: HeadingTracker
+    private lateinit var pathGuidanceEngine: PathGuidanceEngine
     private lateinit var hapticController: HapticController
     private lateinit var proximityRouter: ProximityAudioRouter
     private lateinit var hapticVocabulary: HapticVocabulary
@@ -132,6 +147,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         hapticVocabulary = HapticVocabulary(vibrator)
         hapticController = HapticController(vibrator, hapticVocabulary)
         imuFusionEngine = ImuFusionEngine(this)
+        headingTracker = HeadingTracker(this)
+        pathGuidanceEngine = PathGuidanceEngine()
         proximityRouter = ProximityAudioRouter.create(this)
         zoneAggregator = SpatialZoneAggregator()
         activeCalibrator = depthEstimator.calibrator
@@ -182,6 +199,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             }
 
             imuFusionEngine.start()
+            headingTracker.start()
+            pathGuidanceEngine.reset()
             proximityRouter.start()
             try {
                 cameraPipeline.start(this, this)
@@ -378,6 +397,23 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 bypassStationaryGate = bypassStationaryGate
             )
             val dispatched = outcome.dispatched
+            val currentHeading = headingTracker.headingDeg.value
+            val goal = activeGoal
+            val goalDelta = goal?.fixedBearingDeg?.let { targetBearing ->
+                CompassGeoMath.normalizeAngleDelta(targetBearing, currentHeading)
+            }
+            val guidance: GuidanceInstruction = pathGuidanceEngine.evaluate(
+                zoneDistancesM = aggregation.zoneDistancesM,
+                hazards = aggregation.hazards,
+                imuState = imuState,
+                goalBearingDeltaDeg = goalDelta,
+                goalDistanceM = goal?.remainingDistanceM,
+                bypassStationaryGate = bypassStationaryGate,
+                timestampMs = nowMs
+            )
+            if (guidance.shouldSpeak) {
+                _spokenGuidance.tryEmit(guidance.spokenText)
+            }
             val endNs = System.nanoTime()
             val latencyMs = (endNs - startNs) / 1_000_000f
             val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
@@ -392,11 +428,12 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 val z = aggregation.zoneDistancesM
                 Log.d(
                     TAG,
-                    "L1 fps=${String.format("%.1f", fps)} stat=${imuState.isStationary} bypass=$bypassStationaryGate " +
+                    "L1 fps=${String.format("%.1f", fps)} ms=${String.format("%.0f", latencyMs)} hdg=${currentHeading.toInt()} " +
+                        "stat=${imuState.isStationary} bypass=$bypassStationaryGate " +
                         "depth=${if (depthEstimator.isRealModel) "REAL" else "FAKE"} " +
                         "L=${fmtDist(z[SpatialZone.LEFT])} C=${fmtDist(z[SpatialZone.CENTER])} R=${fmtDist(z[SpatialZone.RIGHT])} " +
                         "U=${fmtDist(z[SpatialZone.UPPER_HEAD])} D=${fmtDist(z[SpatialZone.LOWER_GROUND])} " +
-                        "hazard=${dispatched?.let { "${it.type}/${it.zone}" } ?: "none"} reason=${outcome.reason}"
+                        "steer=${guidance.action} reason=${outcome.reason}"
                 )
             }
 
@@ -415,7 +452,11 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
                 calibrationScale = depthEstimator.calibrator.scale,
                 suppressionReason = outcome.reason.name,
-                bypassStationaryGate = bypassStationaryGate
+                bypassStationaryGate = bypassStationaryGate,
+                headingDeg = currentHeading,
+                guidanceAction = guidance.action,
+                guidanceText = guidance.spokenText,
+                activeGoalLabel = goal?.label
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Unhandled frame error (recovered without crash)", t)
@@ -426,6 +467,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         val real = LiteRtDepthEstimator(
             modelFile = modelFile,
             calibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE),
+            preferCpu = true,
             logger = { Log.i(TAG, it) }
         )
         return try {
@@ -498,6 +540,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             isStarted = false
             cameraPipeline.stop()
             imuFusionEngine.stop()
+            headingTracker.stop()
             proximityRouter.stop()
             hapticController.cancel()
         }
@@ -510,6 +553,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         if (isStarted) {
             cameraPipeline.stop()
             imuFusionEngine.stop()
+            headingTracker.stop()
             proximityRouter.stop()
             hapticController.cancel()
             isStarted = false
@@ -589,6 +633,16 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
         private val _latestFrameJpeg = MutableStateFlow<ByteArray?>(null)
         val latestFrameJpeg: StateFlow<ByteArray?> = _latestFrameJpeg.asStateFlow()
+
+        private val _spokenGuidance = MutableSharedFlow<String>(extraBufferCapacity = 8)
+        val spokenGuidance: SharedFlow<String> = _spokenGuidance.asSharedFlow()
+
+        @Volatile
+        var activeGoal: NavigationGoal? = null
+            set(value) {
+                field = value
+                _telemetry.value = _telemetry.value.copy(activeGoalLabel = value?.label)
+            }
 
         @Volatile
         private var activeCalibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE)

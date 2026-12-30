@@ -15,6 +15,7 @@ import com.sixthsense.app.core.config.AppConfig
 import com.sixthsense.app.core.model.HazardEvent
 import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.SpatialZone
+import com.sixthsense.app.guidance.NavigationGoal
 import com.sixthsense.app.haptics.HapticVocabulary
 import com.sixthsense.app.reasoning.LiteRtLmManager
 import com.sixthsense.app.reasoning.RealLiteRtLmEngineFactory
@@ -97,6 +98,7 @@ class NavigationViewModel(
                         when {
                             telemetry.lastError != null -> "Error: ${telemetry.lastError}"
                             !telemetry.isRunning -> "Navigation stopped."
+                            telemetry.guidanceText.isNotBlank() -> telemetry.guidanceText
                             telemetry.activeHazard != null ->
                                 "${telemetry.activeHazard.type.name} ${telemetry.activeHazard.zone.name} " +
                                     String.format("%.1f meters", telemetry.activeHazard.distanceM)
@@ -110,6 +112,14 @@ class NavigationViewModel(
                         ),
                         statusAnnouncement = announcement
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            NavigationForegroundService.spokenGuidance.collect { instruction ->
+                if (!isVlmBusyOrShowingResult) {
+                    ttsEngine.applyRoute(_uiState.value.telemetry.audioRoute)
+                    ttsEngine.speak(instruction, flushQueue = true)
                 }
             }
         }
@@ -171,6 +181,19 @@ class NavigationViewModel(
         }
     }
 
+    fun setNavigationGoal(goal: NavigationGoal?) {
+        NavigationForegroundService.activeGoal = goal
+        val msg = if (goal != null) "Goal set: ${goal.label}" else "Goal cleared."
+        ttsEngine.applyRoute(_uiState.value.telemetry.audioRoute)
+        ttsEngine.speak(msg, flushQueue = true)
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(activeGoalLabel = goal?.label),
+                statusAnnouncement = msg
+            )
+        }
+    }
+
     fun toggleBypassStationaryGate() {
         val next = !NavigationForegroundService.bypassStationaryGate
         NavigationForegroundService.bypassStationaryGate = next
@@ -210,19 +233,31 @@ class NavigationViewModel(
     fun triggerSceneQuery(explicitPrompt: String? = null) {
         // Immediate tactile confirmation so blind users know the trigger registered
         try {
-            vibrator.vibrate(VibrationEffect.createOneShot(45L, 200))
+            vibrator.vibrate(VibrationEffect.createOneShot(60L, 255))
         } catch (_: Throwable) {
             // Non-fatal on devices without vibrator
         }
 
+        val currentVlm = liteRtLmManager.state.value
+        if (currentVlm == VlmState.LOADING || currentVlm == VlmState.GENERATING) {
+            ttsEngine.applyRoute(_uiState.value.telemetry.audioRoute)
+            ttsEngine.speak("Still analyzing, please wait.", flushQueue = true)
+            _uiState.update {
+                it.copy(statusAnnouncement = "Still analyzing... please wait.")
+            }
+            return
+        }
+
         activeQueryJob?.cancel()
         ttsEngine.stop()
+        ttsEngine.applyRoute(_uiState.value.telemetry.audioRoute)
+        ttsEngine.speak("Looking ahead.", flushQueue = true)
         isVlmBusyOrShowingResult = true
         Log.i("SixthSenseVLM", "Scene query triggered (frameBytes=${NavigationForegroundService.latestFrameJpeg.value?.size ?: 0})")
 
         _uiState.update {
             it.copy(
-                vlmResponseText = "Loading Gemma 4 E2B & analyzing scene...",
+                vlmResponseText = "Analyzing scene offline...",
                 statusAnnouncement = "Analyzing scene offline..."
             )
         }

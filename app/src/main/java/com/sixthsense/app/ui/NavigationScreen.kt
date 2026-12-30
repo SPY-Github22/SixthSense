@@ -318,6 +318,20 @@ private fun DebugTelemetryOverlay(
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace
             )
+            Text(
+                text = "Heading: ${telemetry.headingDeg.toInt()}° | Action: ${telemetry.guidanceAction.name}",
+                color = TextLight,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            if (!telemetry.activeGoalLabel.isNullOrBlank()) {
+                Text(
+                    text = "Goal: ${telemetry.activeGoalLabel}",
+                    color = SafeGreen,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
 
         // Bypass Stationary Gate Toggle (desk testing)

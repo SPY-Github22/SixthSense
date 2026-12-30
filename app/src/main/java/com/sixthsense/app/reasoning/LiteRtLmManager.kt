@@ -250,6 +250,12 @@ class LiteRtLmManager(
                         private fun finishStream(doneLatch: CountDownLatch, error: Throwable?) {
                             activeStreamLatch.compareAndSet(doneLatch, null)
                             doneLatch.countDown()
+                            if (error is java.util.concurrent.CancellationException && !isShutDown.get()) {
+                                // litertlm-android 0.21.x poisons a Conversation after cancelProcess(); recreate cleanly.
+                                executor.execute {
+                                    recreateConversationOnLmThread()
+                                }
+                            }
                             if (!isShutDown.get() && _state.value == VlmState.GENERATING) {
                                 _state.value = VlmState.READY
                                 scheduleInactivityUnload()
@@ -398,6 +404,30 @@ class LiteRtLmManager(
             Thread.currentThread().interrupt()
         } finally {
             activeStreamLatch.compareAndSet(latch, null)
+        }
+        if (!isShutDown.get() && engine != null) {
+            recreateConversationOnLmThread()
+        }
+    }
+
+    private fun recreateConversationOnLmThread() {
+        val eng = engine ?: return
+        val oldConv = conversation
+        conversation = null
+        if (oldConv != null) {
+            try {
+                oldConv.close()
+            } catch (t: Throwable) {
+                logger("conversation.close() during recreate error: ${t.message}")
+            }
+        }
+        try {
+            conversation = eng.createConversation()
+            logger("Recreated clean LiteRT-LM Conversation after cancel")
+        } catch (t: Throwable) {
+            logger("Failed to recreate Conversation: ${t.message}")
+            _lastError.value = t.message
+            _state.value = VlmState.ERROR
         }
     }
 

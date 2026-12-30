@@ -1,6 +1,7 @@
 package com.sixthsense.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.sixthsense.app.guidance.CompassGeoMath
 import com.sixthsense.app.ui.NavigationScreen
 import com.sixthsense.app.ui.NavigationViewModel
 
@@ -44,6 +46,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestMissingPermissions()
+        handleGeoIntent(intent)
 
         val colorScheme = darkColorScheme(
             primary = Color(0xFFFFB300),
@@ -86,6 +89,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleGeoIntent(intent)
+    }
+
+    private fun handleGeoIntent(intent: Intent?) {
+        val data = intent?.dataString ?: return
+        val goal = CompassGeoMath.parseGeoUri(data) ?: return
+        Log.i("SixthSense", "Received offline geo goal: ${goal.label}")
+        viewModel.setNavigationGoal(goal)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {

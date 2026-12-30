@@ -81,6 +81,7 @@ class LiteRtDepthEstimator(
     override val inputSpec: ModelInputSpec = ModelInputSpec.MIDAS_SMALL_256,
     override val calibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.METRIC_DIRECT),
     private val modelLoader: CompiledModelLoader = LiteRtCompiledModelLoader(),
+    private val preferCpu: Boolean = false,
     private val logger: (String) -> Unit = {}
 ) : DepthEstimator {
 
@@ -105,12 +106,17 @@ class LiteRtDepthEstimator(
             throw ModelMissingException(modelFile.absolutePath)
         }
 
-        val handle = try {
-            logger("Attempting LiteRT depth model initialization with GPU accelerator")
-            modelLoader.load(modelFile.absolutePath, Accelerator.GPU)
-        } catch (gpuError: Throwable) {
-            logger("GPU depth delegate unavailable (${gpuError.message}); falling back to CPU")
+        val handle = if (preferCpu) {
+            logger("Initializing LiteRT depth model on CPU/YNNPACK (avoiding Mali gralloc stall)")
             modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
+        } else {
+            try {
+                logger("Attempting LiteRT depth model initialization with GPU accelerator")
+                modelLoader.load(modelFile.absolutePath, Accelerator.GPU)
+            } catch (gpuError: Throwable) {
+                logger("GPU depth delegate unavailable (${gpuError.message}); falling back to CPU")
+                modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
+            }
         }
         modelHandle = handle
         logger("DepthEstimator ready on ${handle.accelerator} (${inputSpec.width}x${inputSpec.height})")
