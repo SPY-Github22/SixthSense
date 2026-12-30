@@ -341,8 +341,8 @@ def main():
         str(mp4_path),
     ]
     subprocess.run(cmd, check=True)
-    # Save 3 keyframe screenshots for quick visual inspection / walkthrough
-    for kf in (55, 180, 280):
+    # Save keyframe screenshots for quick visual inspection / walkthrough (incl. frame 44 oncoming person!)
+    for kf in (44, 55, 180, 280):
         kp = dash_dir / f"dash_{kf:04d}.png"
         if kp.exists():
             Image.open(kp).save(out_dir / f"snapshot_{kf:04d}.png")
