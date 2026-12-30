@@ -50,6 +50,11 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
+            all {
+                listOf("sixthsense.sim.dir", "sixthsense.sim.mode").forEach { key ->
+                    System.getProperty(key)?.let { value -> it.systemProperty(key, value) }
+                }
+            }
         }
     }
 

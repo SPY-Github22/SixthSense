@@ -24,3 +24,6 @@ benchmarks/device_report.txt
 *.aar
 *.bin
 !gradle/wrapper/gradle-wrapper.jar
+sim/output/
+sim/.venv/
+sim/__pycache__/
