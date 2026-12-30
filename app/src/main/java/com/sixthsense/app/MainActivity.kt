@@ -54,10 +54,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
-            (event?.repeatCount ?: 0) == 0 &&
-            viewModel.uiState.value.telemetry.isRunning
-        ) {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && (event?.repeatCount ?: 0) == 0) {
             viewModel.triggerSceneQuery()
             return true
         }

@@ -77,11 +77,22 @@ class DefaultInactivityScheduler : InactivityScheduler {
     }
 }
 
-class RealLiteRtLmEngineFactory : LmEngineFactory {
+class RealLiteRtLmEngineFactory(
+    private val cacheDir: String? = null,
+    private val preferredBackend: Backend = Backend.GPU()
+) : LmEngineFactory {
     override fun create(modelPath: String): LmEngineAdapter {
+        val visionBackend = when (preferredBackend) {
+            is Backend.GPU -> Backend.GPU()
+            else -> Backend.CPU()
+        }
         val config = EngineConfig(
             modelPath = modelPath,
-            backend = Backend.GPU()
+            backend = preferredBackend,
+            visionBackend = visionBackend,
+            maxNumTokens = 1024,
+            maxNumImages = 1,
+            cacheDir = cacheDir
         )
         val engine = Engine(config)
         return object : LmEngineAdapter {
@@ -108,7 +119,12 @@ class RealLiteRtLmEngineFactory : LmEngineFactory {
                             contents,
                             object : MessageCallback {
                                 override fun onMessage(message: Message) {
-                                    callback.onToken(message.contents.toString())
+                                    val text = message.contents.contents
+                                        .filterIsInstance<Content.Text>()
+                                        .joinToString("") { it.text }
+                                    if (text.isNotEmpty()) {
+                                        callback.onToken(text)
+                                    }
                                 }
 
                                 override fun onDone() {
@@ -149,6 +165,7 @@ class RealLiteRtLmEngineFactory : LmEngineFactory {
 class LiteRtLmManager(
     private val modelFile: File,
     private val engineFactory: LmEngineFactory = RealLiteRtLmEngineFactory(),
+    private val fallbackEngineFactory: LmEngineFactory? = null,
     private val inactivityTimeoutMs: Long = AppConfig.VLM_INACTIVITY_TIMEOUT_MS,
     private val inactivityScheduler: InactivityScheduler = DefaultInactivityScheduler(),
     private val streamTerminateTimeoutMs: Long = 5_000L,
@@ -318,28 +335,25 @@ class LiteRtLmManager(
         _state.value = VlmState.LOADING
         _lastError.value = null
 
-        val candidate = try {
-            engineFactory.create(modelFile.absolutePath)
-        } catch (t: Throwable) {
-            _lastError.value = t.message ?: "Failed to create LiteRT-LM engine"
-            _state.value = VlmState.ERROR
-            return false
-        }
-
+        // Try primary engine factory; if initialize() fails and fallback factory is provided, retry once on CPU.
         // CRITICAL: Never call close() on an engine whose initialize() threw.
-        try {
-            candidate.initialize()
-        } catch (t: Throwable) {
-            logger("LiteRT-LM initialize() failed; NOT calling close(): ${t.message}")
-            _lastError.value = t.message ?: "Engine initialization failed"
+        val initialized = tryInitEngine(engineFactory, modelFile.absolutePath)
+            ?: if (fallbackEngineFactory != null) {
+                logger("Primary LiteRT-LM backend failed; retrying with fallback backend")
+                tryInitEngine(fallbackEngineFactory, modelFile.absolutePath)
+            } else {
+                null
+            }
+
+        if (initialized == null) {
             _state.value = VlmState.ERROR
             return false
         }
 
         // Only store reference AFTER initialize() succeeded cleanly.
-        engine = candidate
+        engine = initialized
         return try {
-            conversation = candidate.createConversation()
+            conversation = initialized.createConversation()
             _state.value = VlmState.READY
             true
         } catch (t: Throwable) {
@@ -348,6 +362,26 @@ class LiteRtLmManager(
             closeResourcesOnLmThread()
             _state.value = VlmState.ERROR
             false
+        }
+    }
+
+    private fun tryInitEngine(factory: LmEngineFactory, modelPath: String): LmEngineAdapter? {
+        val candidate = try {
+            factory.create(modelPath)
+        } catch (t: Throwable) {
+            logger("LiteRT-LM create() failed: ${t.message}")
+            _lastError.value = t.message ?: "Failed to create LiteRT-LM engine"
+            return null
+        }
+
+        return try {
+            candidate.initialize()
+            candidate
+        } catch (t: Throwable) {
+            // CRITICAL: Never call close() on an engine whose initialize() threw.
+            logger("LiteRT-LM initialize() failed; NOT calling close(): ${t.message}")
+            _lastError.value = t.message ?: "Engine initialization failed"
+            null
         }
     }
 

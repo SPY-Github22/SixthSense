@@ -13,8 +13,10 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.os.Build
 import android.os.IBinder
+import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -50,6 +52,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.Executors
 
 data class NavigationTelemetry(
     val isRunning: Boolean = false,
@@ -70,6 +73,11 @@ data class NavigationTelemetry(
 /**
  * Persistent foreground service (camera|microphone) owning the continuous Layer 1 safety loop
  * so haptic spatial navigation survives screen lock and pocket dimming.
+ *
+ * Guarantees:
+ * - Calls startForeground() immediately without blocking the main thread on model loading.
+ * - Loads LiteRT .tflite models on a background thread with dry-run shape validation and CPU fallback.
+ * - Catches all per-frame inference errors cleanly so a bad frame or model never kills the process.
  */
 class NavigationForegroundService : Service(), LifecycleOwner {
 
@@ -77,23 +85,36 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
 
+    private lateinit var vibrator: Vibrator
     private lateinit var imuFusionEngine: ImuFusionEngine
     private lateinit var hapticController: HapticController
     private lateinit var proximityRouter: ProximityAudioRouter
-    private lateinit var depthEstimator: DepthEstimator
-    private lateinit var obstacleDetector: ObstacleDetector
     private lateinit var hapticVocabulary: HapticVocabulary
     private lateinit var zoneAggregator: SpatialZoneAggregator
-    private lateinit var yuvConverter: YuvToRgbTensorConverter
     private lateinit var cameraPipeline: CameraPipelineManager
 
-    private var rgbBuffer: FloatArray = FloatArray(0)
+    private val modelLoaderExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "SixthSenseModelLoader").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var depthEstimator: DepthEstimator = FakeDepthEstimator().apply { initialize() }
+
+    @Volatile
+    private var obstacleDetector: ObstacleDetector = FakeObstacleDetector().apply { initialize() }
+
+    @Volatile
+    private var yuvConverter: YuvToRgbTensorConverter = YuvToRgbTensorConverter(depthEstimator.inputSpec)
+
+    @Volatile
+    private var rgbBuffer: FloatArray = FloatArray(yuvConverter.expectedBufferSize)
+
     private var yPlaneBuf: ByteArray = ByteArray(0)
     private var uPlaneBuf: ByteArray = ByteArray(0)
     private var vPlaneBuf: ByteArray = ByteArray(0)
     private var lastFrameTimeNs: Long = 0L
     private var lastJpegSnapshotMs: Long = 0L
-    private var usingFallbackModel: Boolean = false
+    private var usingFallbackModel: Boolean = true
     private var isStarted: Boolean = false
 
     override fun onCreate() {
@@ -101,38 +122,27 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         createNotificationChannel()
 
-        val vibrator = resolveVibrator(this)
+        vibrator = resolveVibrator(this)
         hapticVocabulary = HapticVocabulary(vibrator)
         hapticController = HapticController(vibrator, hapticVocabulary)
         imuFusionEngine = ImuFusionEngine(this)
         proximityRouter = ProximityAudioRouter.create(this)
         zoneAggregator = SpatialZoneAggregator()
-
-        val modelsDir = File(filesDir, AppConfig.MODELS_DIR_NAME)
-        val depthModelFile = File(modelsDir, AppConfig.DEPTH_MODEL_FILENAME)
-        val obstacleModelFile = File(modelsDir, AppConfig.OBSTACLE_MODEL_FILENAME)
-        val asrDir = File(modelsDir, "asr")
-
-        depthEstimator = initDepthEstimatorWithDevFallback(depthModelFile)
-        obstacleDetector = initObstacleDetectorWithDevFallback(obstacleModelFile)
         activeCalibrator = depthEstimator.calibrator
-
-        yuvConverter = YuvToRgbTensorConverter(depthEstimator.inputSpec)
-        rgbBuffer = FloatArray(yuvConverter.expectedBufferSize)
-
-        val asrReady = SherpaOnnxLoader.isAarPresent() && SherpaOnnxLoader.hasAsrModels(asrDir)
-        _telemetry.value = _telemetry.value.copy(
-            isDepthReal = depthEstimator.isRealModel,
-            isObstacleReal = obstacleDetector.isRealModel,
-            isAsrReady = asrReady,
-            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
-            calibrationScale = depthEstimator.calibrator.scale
-        )
 
         cameraPipeline = CameraPipelineManager(
             throttlePolicy = FrameThrottlePolicy(),
             imuStateProvider = { imuFusionEngine.imuState.value },
             onFrame = { imageProxy, imu -> processCameraFrame(imageProxy, imu) }
+        )
+
+        val modelsDir = File(filesDir, AppConfig.MODELS_DIR_NAME)
+        val asrDir = File(modelsDir, "asr")
+        val asrReady = SherpaOnnxLoader.isAarPresent() && SherpaOnnxLoader.hasAsrModels(asrDir)
+        _telemetry.value = _telemetry.value.copy(
+            isAsrReady = asrReady,
+            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+            calibrationScale = depthEstimator.calibrator.scale
         )
     }
 
@@ -147,110 +157,222 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             startAsForeground()
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+
+            try {
+                vibrator.vibrate(VibrationEffect.createOneShot(60L, 220))
+            } catch (_: Throwable) {
+                // Non-fatal
+            }
+
             imuFusionEngine.start()
             proximityRouter.start()
-            cameraPipeline.start(this, this)
+            try {
+                cameraPipeline.start(this, this)
+            } catch (t: Throwable) {
+                Log.e(TAG, "CameraX start failed", t)
+            }
+
             _telemetry.value = _telemetry.value.copy(
                 isRunning = true,
                 usingFallbackModel = usingFallbackModel,
+                isDepthReal = depthEstimator.isRealModel,
+                isObstacleReal = obstacleDetector.isRealModel,
                 audioRoute = proximityRouter.currentRoute.value
             )
+
+            loadModelsInBackground()
         }
         return START_STICKY
     }
 
+    private fun loadModelsInBackground() {
+        val modelsDir = File(filesDir, AppConfig.MODELS_DIR_NAME)
+        val depthModelFile = File(modelsDir, AppConfig.DEPTH_MODEL_FILENAME)
+        val obstacleModelFile = File(modelsDir, AppConfig.OBSTACLE_MODEL_FILENAME)
+
+        modelLoaderExecutor.execute {
+            // Load Depth model off the main thread and verify input shape with a dry-run warmup
+            val loadedDepth = initDepthEstimatorSafely(depthModelFile)
+            val newConverter = YuvToRgbTensorConverter(loadedDepth.inputSpec)
+            val newRgbBuf = FloatArray(newConverter.expectedBufferSize)
+
+            val previousDepth = depthEstimator
+            yuvConverter = newConverter
+            rgbBuffer = newRgbBuf
+            depthEstimator = loadedDepth
+            activeCalibrator = loadedDepth.calibrator
+            usingFallbackModel = !loadedDepth.isRealModel
+            if (previousDepth !== loadedDepth) {
+                try {
+                    previousDepth.close()
+                } catch (_: Throwable) {
+                }
+            }
+
+            // Load Obstacle model off the main thread
+            val loadedObstacle = initObstacleDetectorSafely(obstacleModelFile)
+            val previousObstacle = obstacleDetector
+            obstacleDetector = loadedObstacle
+            if (previousObstacle !== loadedObstacle) {
+                try {
+                    previousObstacle.close()
+                } catch (_: Throwable) {
+                }
+            }
+
+            _telemetry.value = _telemetry.value.copy(
+                usingFallbackModel = usingFallbackModel,
+                isDepthReal = depthEstimator.isRealModel,
+                isObstacleReal = obstacleDetector.isRealModel,
+                calibrationScale = depthEstimator.calibrator.scale
+            )
+            Log.i(
+                TAG,
+                "Models ready: depthReal=${depthEstimator.isRealModel} (${depthEstimator.activeAccelerator}), " +
+                    "obstacleReal=${obstacleDetector.isRealModel} (${obstacleDetector.activeAccelerator})"
+            )
+        }
+    }
+
     private fun startAsForeground() {
         val notification = buildNotification()
-        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            0
+        try {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, AppConfig.FGS_NOTIFICATION_ID, notification, fgsType)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Combined camera|microphone FGS failed (${t.message}); retrying camera-only")
+            val cameraOnlyType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, AppConfig.FGS_NOTIFICATION_ID, notification, cameraOnlyType)
         }
-        ServiceCompat.startForeground(this, AppConfig.FGS_NOTIFICATION_ID, notification, fgsType)
     }
 
     private fun processCameraFrame(imageProxy: ImageProxy, imuState: ImuState) {
-        val startNs = System.nanoTime()
+        try {
+            val startNs = System.nanoTime()
 
-        val yPlane = imageProxy.planes[0]
-        val uPlane = imageProxy.planes[1]
-        val vPlane = imageProxy.planes[2]
+            val yPlane = imageProxy.planes[0]
+            val uPlane = imageProxy.planes[1]
+            val vPlane = imageProxy.planes[2]
 
-        yPlaneBuf = copyPlane(yPlane, yPlaneBuf)
-        uPlaneBuf = copyPlane(uPlane, uPlaneBuf)
-        vPlaneBuf = copyPlane(vPlane, vPlaneBuf)
+            yPlaneBuf = copyPlane(yPlane, yPlaneBuf)
+            uPlaneBuf = copyPlane(uPlane, uPlaneBuf)
+            vPlaneBuf = copyPlane(vPlane, vPlaneBuf)
 
-        yuvConverter.convertToFloatRgb(
-            yPlane = yPlaneBuf,
-            uPlane = uPlaneBuf,
-            vPlane = vPlaneBuf,
-            srcWidth = imageProxy.width,
-            srcHeight = imageProxy.height,
-            yRowStride = yPlane.rowStride,
-            uvRowStride = uPlane.rowStride,
-            uvPixelStride = uPlane.pixelStride,
-            outBuffer = rgbBuffer
-        )
-
-        val depthFrame = depthEstimator.estimate(rgbBuffer, startNs)
-        val aggregation = zoneAggregator.process(depthFrame, imuState)
-        val dispatched = hapticController.dispatchHighestPriority(aggregation.hazards, imuState)
-
-        val nowMs = startNs / 1_000_000L
-        if (nowMs - lastJpegSnapshotMs >= 500L) {
-            lastJpegSnapshotMs = nowMs
-            encodeSnapshotJpeg(yPlaneBuf, uPlaneBuf, vPlaneBuf, imageProxy.width, imageProxy.height)?.let { bytes ->
-                _latestFrameJpeg.value = bytes
+            // Always refresh JPEG snapshot periodically so Layer 2 ASK SCENE has a fresh frame
+            val nowMs = startNs / 1_000_000L
+            if (nowMs - lastJpegSnapshotMs >= 500L) {
+                lastJpegSnapshotMs = nowMs
+                encodeSnapshotJpeg(yPlaneBuf, uPlaneBuf, vPlaneBuf, imageProxy.width, imageProxy.height)?.let { bytes ->
+                    _latestFrameJpeg.value = bytes
+                }
             }
-        }
 
-        val endNs = System.nanoTime()
-        val latencyMs = (endNs - startNs) / 1_000_000f
-        val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
-            1_000_000_000f / (endNs - lastFrameTimeNs).toFloat()
-        } else {
-            0f
-        }
-        lastFrameTimeNs = endNs
+            val converter = yuvConverter
+            var localRgb = rgbBuffer
+            if (localRgb.size != converter.expectedBufferSize) {
+                localRgb = FloatArray(converter.expectedBufferSize)
+                rgbBuffer = localRgb
+            }
 
-        _telemetry.value = NavigationTelemetry(
-            isRunning = true,
-            fps = fps,
-            latencyMs = latencyMs,
-            imuState = imuState,
-            zoneDistancesM = aggregation.zoneDistancesM,
-            activeHazard = dispatched ?: aggregation.hazards.firstOrNull(),
-            audioRoute = proximityRouter.currentRoute.value,
-            usingFallbackModel = usingFallbackModel,
-            isDepthReal = depthEstimator.isRealModel,
-            isObstacleReal = obstacleDetector.isRealModel,
-            isAsrReady = _telemetry.value.isAsrReady,
-            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
-            calibrationScale = depthEstimator.calibrator.scale
-        )
+            converter.convertToFloatRgb(
+                yPlane = yPlaneBuf,
+                uPlane = uPlaneBuf,
+                vPlane = vPlaneBuf,
+                srcWidth = imageProxy.width,
+                srcHeight = imageProxy.height,
+                yRowStride = yPlane.rowStride,
+                uvRowStride = uPlane.rowStride,
+                uvPixelStride = uPlane.pixelStride,
+                outBuffer = localRgb
+            )
+
+            val depthEstimatorLocal = depthEstimator
+            val depthFrame = try {
+                depthEstimatorLocal.estimate(localRgb, startNs)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Depth inference failed; falling back to FakeDepthEstimator", t)
+                val fallback = FakeDepthEstimator().apply { initialize() }
+                depthEstimator = fallback
+                usingFallbackModel = true
+                fallback.estimate(localRgb, startNs)
+            }
+
+            val aggregation = zoneAggregator.process(depthFrame, imuState)
+            val dispatched = hapticController.dispatchHighestPriority(aggregation.hazards, imuState)
+
+            val endNs = System.nanoTime()
+            val latencyMs = (endNs - startNs) / 1_000_000f
+            val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
+                1_000_000_000f / (endNs - lastFrameTimeNs).toFloat()
+            } else {
+                0f
+            }
+            lastFrameTimeNs = endNs
+
+            _telemetry.value = NavigationTelemetry(
+                isRunning = true,
+                fps = fps,
+                latencyMs = latencyMs,
+                imuState = imuState,
+                zoneDistancesM = aggregation.zoneDistancesM,
+                activeHazard = dispatched ?: aggregation.hazards.firstOrNull(),
+                audioRoute = proximityRouter.currentRoute.value,
+                usingFallbackModel = usingFallbackModel,
+                isDepthReal = depthEstimator.isRealModel,
+                isObstacleReal = obstacleDetector.isRealModel,
+                isAsrReady = _telemetry.value.isAsrReady,
+                hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+                calibrationScale = depthEstimator.calibrator.scale
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unhandled frame error (recovered without crash)", t)
+        }
     }
 
-    private fun initDepthEstimatorWithDevFallback(modelFile: File): DepthEstimator {
+    private fun initDepthEstimatorSafely(modelFile: File): DepthEstimator {
         val real = LiteRtDepthEstimator(
             modelFile = modelFile,
-            calibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE)
+            calibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE),
+            logger = { Log.i(TAG, it) }
         )
         return try {
             real.initialize()
-            usingFallbackModel = false
+            // Dry-run shape parity check before swapping into the live hot loop
+            val warmup = FloatArray(real.inputSpec.elementCount)
+            real.estimate(warmup, 0L)
             real
-        } catch (_: Throwable) {
-            usingFallbackModel = true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Depth model failed init/warmup (${t.message}); using FakeDepthEstimator", t)
+            try {
+                real.close()
+            } catch (_: Throwable) {
+            }
             FakeDepthEstimator().apply { initialize() }
         }
     }
 
-    private fun initObstacleDetectorWithDevFallback(modelFile: File): ObstacleDetector {
-        val real = LiteRtObstacleDetector(modelFile = modelFile)
+    private fun initObstacleDetectorSafely(modelFile: File): ObstacleDetector {
+        val real = LiteRtObstacleDetector(
+            modelFile = modelFile,
+            logger = { Log.i(TAG, it) }
+        )
         return try {
             real.initialize()
             real
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e(TAG, "Obstacle model failed init (${t.message}); using FakeObstacleDetector", t)
+            try {
+                real.close()
+            } catch (_: Throwable) {
+            }
             FakeObstacleDetector().apply { initialize() }
         }
     }
@@ -306,8 +428,15 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             hapticController.cancel()
             isStarted = false
         }
-        depthEstimator.close()
-        obstacleDetector.close()
+        modelLoaderExecutor.shutdownNow()
+        try {
+            depthEstimator.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            obstacleDetector.close()
+        } catch (_: Throwable) {
+        }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         _telemetry.value = _telemetry.value.copy(isRunning = false, activeHazard = null, fps = 0f)
@@ -367,6 +496,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     }
 
     companion object {
+        private const val TAG = "SixthSenseL1"
+
         private val _telemetry = MutableStateFlow(NavigationTelemetry())
         val telemetry: StateFlow<NavigationTelemetry> = _telemetry.asStateFlow()
 

@@ -3,10 +3,13 @@ package com.sixthsense.app.ui
 import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.ai.edge.litertlm.Backend
 import com.sixthsense.app.audio.OfflineTtsEngine
 import com.sixthsense.app.core.config.AppConfig
 import com.sixthsense.app.core.model.HazardEvent
@@ -14,6 +17,7 @@ import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.SpatialZone
 import com.sixthsense.app.haptics.HapticVocabulary
 import com.sixthsense.app.reasoning.LiteRtLmManager
+import com.sixthsense.app.reasoning.RealLiteRtLmEngineFactory
 import com.sixthsense.app.reasoning.SceneQueryUseCase
 import com.sixthsense.app.reasoning.SherpaOnnxLoader
 import com.sixthsense.app.reasoning.VlmState
@@ -51,7 +55,13 @@ class NavigationViewModel(
     private val vibrator: Vibrator = resolveVibrator(application)
     private val hapticVocabulary = HapticVocabulary(vibrator)
 
-    private val liteRtLmManager = LiteRtLmManager(modelFile = modelFile)
+    private val cachePath = application.cacheDir.absolutePath
+    private val liteRtLmManager = LiteRtLmManager(
+        modelFile = modelFile,
+        engineFactory = RealLiteRtLmEngineFactory(cacheDir = cachePath, preferredBackend = Backend.GPU()),
+        fallbackEngineFactory = RealLiteRtLmEngineFactory(cacheDir = cachePath, preferredBackend = Backend.CPU()),
+        logger = { msg -> Log.i("SixthSenseVLM", msg) }
+    )
     private val sceneQueryUseCase = SceneQueryUseCase(
         lmManager = liteRtLmManager,
         latestFrameJpegProvider = { NavigationForegroundService.latestFrameJpeg.value }
@@ -69,18 +79,24 @@ class NavigationViewModel(
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
 
     private var activeQueryJob: Job? = null
+    @Volatile
+    private var isVlmBusyOrShowingResult: Boolean = false
 
     init {
         viewModelScope.launch {
             NavigationForegroundService.telemetry.collect { telemetry ->
                 _uiState.update { state ->
-                    val announcement = when {
-                        !telemetry.isRunning -> "Navigation stopped."
-                        telemetry.activeHazard != null ->
-                            "${telemetry.activeHazard.type.name} ${telemetry.activeHazard.zone.name} " +
-                                String.format("%.1f meters", telemetry.activeHazard.distanceM)
-                        telemetry.imuState.isStationary -> "Stationary. Low-power monitoring active."
-                        else -> "Path clear. Monitoring ahead."
+                    val announcement = if (isVlmBusyOrShowingResult) {
+                        state.statusAnnouncement
+                    } else {
+                        when {
+                            !telemetry.isRunning -> "Navigation stopped."
+                            telemetry.activeHazard != null ->
+                                "${telemetry.activeHazard.type.name} ${telemetry.activeHazard.zone.name} " +
+                                    String.format("%.1f meters", telemetry.activeHazard.distanceM)
+                            telemetry.imuState.isStationary -> "Stationary. Low-power monitoring active."
+                            else -> "Path clear. Monitoring ahead."
+                        }
                     }
                     state.copy(
                         telemetry = telemetry.copy(
@@ -93,13 +109,29 @@ class NavigationViewModel(
         }
         viewModelScope.launch {
             liteRtLmManager.state.collect { vlmState ->
-                _uiState.update { it.copy(vlmState = vlmState) }
+                _uiState.update { state ->
+                    val msg = when (vlmState) {
+                        VlmState.LOADING -> "Loading Gemma 4 E2B offline... please wait."
+                        VlmState.GENERATING -> "Analyzing camera view offline..."
+                        VlmState.MODEL_MISSING -> "Gemma VLM model missing from device storage."
+                        VlmState.ERROR -> "VLM error: ${liteRtLmManager.lastError.value ?: "check logcat"}"
+                        else -> state.statusAnnouncement
+                    }
+                    if (vlmState == VlmState.LOADING || vlmState == VlmState.GENERATING) {
+                        isVlmBusyOrShowingResult = true
+                    }
+                    state.copy(
+                        vlmState = vlmState,
+                        statusAnnouncement = msg
+                    )
+                }
             }
         }
     }
 
     fun toggleNavigation() {
         val context = getApplication<Application>()
+        isVlmBusyOrShowingResult = false
         if (_uiState.value.telemetry.isRunning) {
             sceneQueryUseCase.cancel()
             ttsEngine.stop()
@@ -139,9 +171,24 @@ class NavigationViewModel(
     }
 
     fun triggerSceneQuery(explicitPrompt: String? = null) {
+        // Immediate tactile confirmation so blind users know the trigger registered
+        try {
+            vibrator.vibrate(VibrationEffect.createOneShot(45L, 200))
+        } catch (_: Throwable) {
+            // Non-fatal on devices without vibrator
+        }
+
         activeQueryJob?.cancel()
         ttsEngine.stop()
-        _uiState.update { it.copy(vlmResponseText = "", statusAnnouncement = "Analyzing scene offline...") }
+        isVlmBusyOrShowingResult = true
+        Log.i("SixthSenseVLM", "Scene query triggered (frameBytes=${NavigationForegroundService.latestFrameJpeg.value?.size ?: 0})")
+
+        _uiState.update {
+            it.copy(
+                vlmResponseText = "Loading Gemma 4 E2B & analyzing scene...",
+                statusAnnouncement = "Analyzing scene offline..."
+            )
+        }
 
         activeQueryJob = viewModelScope.launch {
             val builder = StringBuilder()
@@ -153,6 +200,7 @@ class NavigationViewModel(
                     onSentenceSpoken = { sentence ->
                         if (builder.isNotEmpty()) builder.append(' ')
                         builder.append(sentence)
+                        Log.i("SixthSenseVLM", "Sentence ready: $sentence")
                         _uiState.update {
                             it.copy(
                                 vlmResponseText = builder.toString(),
@@ -161,7 +209,16 @@ class NavigationViewModel(
                         }
                     }
                 )
+                if (builder.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            vlmResponseText = "No response text received from VLM.",
+                            statusAnnouncement = "No response received."
+                        )
+                    }
+                }
             } catch (t: Throwable) {
+                Log.e("SixthSenseVLM", "Scene query failed", t)
                 val message = when (liteRtLmManager.state.value) {
                     VlmState.MODEL_MISSING -> "Gemma VLM model missing from device storage."
                     else -> t.message ?: "Scene analysis unavailable."

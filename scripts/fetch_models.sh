@@ -8,7 +8,7 @@ MODELS_DIR="${MODELS_DIR:-./models}"
 FETCH_VLM="${FETCH_VLM:-0}"
 mkdir -p "${MODELS_DIR}/asr"
 
-DEPTH_URL="${DEPTH_URL:-https://huggingface.co/litert-community/depth-anything-v2-small/resolve/main/tflite/depth_anything_v2_small_wi8_afp32.tflite}"
+DEPTH_URL="${DEPTH_URL:-https://huggingface.co/foodforever/midas_v21_small.tflite/resolve/main/midas_v21_small.tflite}"
 OBSTACLE_URL="${OBSTACLE_URL:-https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite}"
 VLM_URL="${VLM_URL:-https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm}"
 
@@ -35,7 +35,7 @@ echo "1. Layer 1 INT8 Obstacle Detector (EfficientDet-Lite0, 4.4 MB):"
 download_if_missing "obstacle_int8.tflite" "${MODELS_DIR}/obstacle_int8.tflite" "${OBSTACLE_URL}"
 
 echo ""
-echo "2. Layer 1 Monocular Depth (Depth Anything V2 Small wi8_afp32, 26.4 MB):"
+echo "2. Layer 1 Monocular Depth (MiDaS v2.1 Small 256x256 NHWC, 63.3 MB):"
 download_if_missing "depth_int8.tflite" "${MODELS_DIR}/depth_int8.tflite" "${DEPTH_URL}"
 
 echo ""
