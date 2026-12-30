@@ -98,12 +98,14 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraVersion")
     implementation("androidx.camera:camera-view:$cameraVersion")
 
-    // Layer 1: LiteRT 2.5.0
-    implementation("com.google.ai.edge.litert:litert:2.5.0")
-    implementation("com.google.ai.edge.litert:litert-gpu:2.5.0")
+    // Layer 1: LiteRT 2.5.0 (litertlm-android:0.21.0 provides litert-ynnpack:2.5.0 which bundles litert runtime + libLiteRt.so)
+    implementation("com.google.ai.edge.litert:litert-api:2.5.0")
+    implementation("com.google.ai.edge.litert:litert-gpu:2.5.0") {
+        exclude(group = "com.google.ai.edge.litert", module = "litert")
+    }
 
-    // Layer 2: LiteRT-LM (latest 0.20.x patch)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
+    // Layer 2: LiteRT-LM (0.21.0 aligns natively with litert/litert-gpu 2.5.0 ABI)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
     // Optional offline ASR AAR (sherpa-onnx arm64-v8a) provisioned into app/libs/ via scripts/fetch_sherpa_aar.sh
     implementation(fileTree("libs") { include("*.aar") })

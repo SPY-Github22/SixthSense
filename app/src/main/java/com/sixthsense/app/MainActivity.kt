@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,10 +22,24 @@ import com.sixthsense.app.ui.NavigationViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: NavigationViewModel by viewModels()
+    private var pendingStartNavigationAfterGrant = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* Permissions granted/denied state handled gracefully at service start */ }
+    ) { results ->
+        val denied = results.filterValues { !it }.keys
+        if (denied.isEmpty()) {
+            if (pendingStartNavigationAfterGrant) {
+                pendingStartNavigationAfterGrant = false
+                viewModel.toggleNavigation()
+            }
+        } else {
+            pendingStartNavigationAfterGrant = false
+            val names = denied.joinToString(", ") { it.substringAfterLast('.') }
+            Log.e("SixthSense", "Runtime permissions denied: $names")
+            viewModel.reportPermissionDenied(names)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,11 +58,23 @@ class MainActivity : ComponentActivity() {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 NavigationScreen(
                     state = state,
-                    onToggleNavigation = { viewModel.toggleNavigation() },
-                    onTriggerSceneQuery = { viewModel.triggerSceneQuery() },
-                    onToggleDebugOverlay = { viewModel.toggleDebugOverlay() },
-                    onTriggerHapticTest = { zone, type -> viewModel.triggerHapticTest(zone, type) },
-                    onCalibrateGroundPlane = { viewModel.triggerGroundCalibration() }
+                    onToggleNavigation = { handleToggleNavigationWithPermissions() },
+                    onTriggerSceneQuery = {
+                        Log.d("SixthSense", "Ask Scene button tapped")
+                        viewModel.triggerSceneQuery()
+                    },
+                    onToggleDebugOverlay = {
+                        Log.d("SixthSense", "Debug Overlay toggled")
+                        viewModel.toggleDebugOverlay()
+                    },
+                    onTriggerHapticTest = { zone, type ->
+                        Log.d("SixthSense", "Haptic self-test tapped: $type $zone")
+                        viewModel.triggerHapticTest(zone, type)
+                    },
+                    onCalibrateGroundPlane = {
+                        Log.d("SixthSense", "Ground plane calibration tapped")
+                        viewModel.triggerGroundCalibration()
+                    }
                 )
             }
         }
@@ -61,17 +88,33 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    private fun requestMissingPermissions() {
-        val needed = buildList {
-            add(Manifest.permission.CAMERA)
-            add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    private fun handleToggleNavigationWithPermissions() {
+        Log.d("SixthSense", "Start/Stop Navigation tapped (running=${viewModel.uiState.value.telemetry.isRunning})")
+        if (viewModel.uiState.value.telemetry.isRunning) {
+            viewModel.toggleNavigation()
+            return
         }
+        val missing = missingPermissions()
+        if (missing.isEmpty()) {
+            viewModel.toggleNavigation()
+        } else {
+            pendingStartNavigationAfterGrant = true
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
 
+    private fun missingPermissions(): List<String> = buildList {
+        add(Manifest.permission.CAMERA)
+        add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }.filter {
+        ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestMissingPermissions() {
+        val needed = missingPermissions()
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
         }

@@ -58,8 +58,9 @@ class NavigationViewModel(
     private val cachePath = application.cacheDir.absolutePath
     private val liteRtLmManager = LiteRtLmManager(
         modelFile = modelFile,
-        engineFactory = RealLiteRtLmEngineFactory(cacheDir = cachePath, preferredBackend = Backend.GPU()),
-        fallbackEngineFactory = RealLiteRtLmEngineFactory(cacheDir = cachePath, preferredBackend = Backend.CPU()),
+        // Use CPU backend as primary on MT6878/Mali to avoid libLiteRtClGlAccelerator.so SIGSEGV during Engine.initialize()
+        engineFactory = RealLiteRtLmEngineFactory(cacheDir = cachePath, preferredBackend = Backend.CPU()),
+        fallbackEngineFactory = null,
         logger = { msg -> Log.i("SixthSenseVLM", msg) }
     )
     private val sceneQueryUseCase = SceneQueryUseCase(
@@ -90,6 +91,7 @@ class NavigationViewModel(
                         state.statusAnnouncement
                     } else {
                         when {
+                            telemetry.lastError != null -> "Error: ${telemetry.lastError}"
                             !telemetry.isRunning -> "Navigation stopped."
                             telemetry.activeHazard != null ->
                                 "${telemetry.activeHazard.type.name} ${telemetry.activeHazard.zone.name} " +
@@ -126,6 +128,15 @@ class NavigationViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun reportPermissionDenied(missingPermissions: String) {
+        isVlmBusyOrShowingResult = false
+        _uiState.update {
+            it.copy(
+                statusAnnouncement = "Permissions required: $missingPermissions. Enable in App Settings."
+            )
         }
     }
 

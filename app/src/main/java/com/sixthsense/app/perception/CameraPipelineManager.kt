@@ -145,6 +145,7 @@ class CameraPipelineManager(
                 timestampMs = clockMs()
             )
             if (shouldRun) {
+                buffer.rewind()
                 onFrame(imageProxy, imuState)
             }
         } finally {

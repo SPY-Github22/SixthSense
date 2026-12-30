@@ -67,7 +67,8 @@ data class NavigationTelemetry(
     val isObstacleReal: Boolean = false,
     val isAsrReady: Boolean = false,
     val hapticsSupportsPrimitives: Boolean = false,
-    val calibrationScale: Float = DepthCalibrator.DEFAULT_SCALE
+    val calibrationScale: Float = DepthCalibrator.DEFAULT_SCALE,
+    val lastError: String? = null
 )
 
 /**
@@ -154,7 +155,18 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
         if (!isStarted) {
             isStarted = true
+        try {
             startAsForeground()
+        } catch (se: SecurityException) {
+            Log.e(TAG, "Foreground service SecurityException", se)
+            isStarted = false
+            _telemetry.value = _telemetry.value.copy(
+                isRunning = false,
+                lastError = "Permission error: ${se.message}"
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
 
@@ -379,9 +391,9 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
     private fun copyPlane(plane: ImageProxy.PlaneProxy, reuse: ByteArray): ByteArray {
         val buf = plane.buffer
+        buf.rewind()
         val size = buf.remaining()
         val out = if (reuse.size >= size) reuse else ByteArray(size)
-        buf.rewind()
         buf.get(out, 0, size)
         return out
     }
@@ -496,7 +508,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     }
 
     companion object {
-        private const val TAG = "SixthSenseL1"
+        private const val TAG = "SixthSense"
 
         private val _telemetry = MutableStateFlow(NavigationTelemetry())
         val telemetry: StateFlow<NavigationTelemetry> = _telemetry.asStateFlow()
