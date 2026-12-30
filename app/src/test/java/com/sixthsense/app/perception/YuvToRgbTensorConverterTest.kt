@@ -144,4 +144,26 @@ class YuvToRgbTensorConverterTest {
         assertTrue("Top row should stay dark after 90° rotation, got $topLeftR", topLeftR < 10f)
         assertTrue("Bottom row should receive right-edge bright column after 90° rotation, got $bottomLeftR", bottomLeftR > 240f)
     }
+
+    @Test
+    fun normalizeWithSpecAppliesImageNetStatsForMidas() {
+        val srcW = 8
+        val srcH = 8
+        val yPlane = ByteArray(srcW * srcH) { 128.toByte() }
+        val uPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+        val vPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+
+        val converter = YuvToRgbTensorConverter(ModelInputSpec.MIDAS_SMALL_256)
+        val out = FloatArray(converter.expectedBufferSize)
+        converter.convertToFloatRgb(
+            yPlane, uPlane, vPlane, srcW, srcH, srcW, srcW / 2, 1,
+            outBuffer = out,
+            normalizeWithSpec = true
+        )
+
+        // Neutral gray RGB=(128,128,128) -> (128 - [123.675, 116.28, 103.53]) / [58.395, 57.12, 57.375]
+        assertEquals((128f - 123.675f) / 58.395f, out[0], 0.05f)
+        assertEquals((128f - 116.28f) / 57.12f, out[1], 0.05f)
+        assertEquals((128f - 103.53f) / 57.375f, out[2], 0.05f)
+    }
 }

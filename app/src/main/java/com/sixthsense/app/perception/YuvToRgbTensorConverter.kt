@@ -132,9 +132,12 @@ class YuvToRgbTensorConverter(
     }
 
     /**
-     * Converts YUV_420_888 planes into an RGB FloatArray scaled to [0f, 1f] (if [normalize] = true)
-     * or [0f, 255f] (if [normalize] = false), applying CameraX [rotationDegrees] (0, 90, 180, 270)
-     * so portrait holds map ceiling=top, floor=bottom, left=left, right=right.
+     * Converts YUV_420_888 planes into an RGB FloatArray scaled to:
+     * - `(channel - inputSpec.mean[c]) / inputSpec.std[c]` if [normalizeWithSpec] = true (e.g., MiDaS ImageNet norm),
+     * - `[0f, 1f]` if [normalize] = true, or
+     * - `[0f, 255f]` if [normalize] = false,
+     * applying CameraX [rotationDegrees] (0, 90, 180, 270) so portrait holds map ceiling=top,
+     * floor=bottom, left=left, right=right.
      */
     fun convertToFloatRgb(
         yPlane: ByteArray,
@@ -147,12 +150,19 @@ class YuvToRgbTensorConverter(
         uvPixelStride: Int,
         outBuffer: FloatArray,
         normalize: Boolean = true,
-        rotationDegrees: Int = 0
+        rotationDegrees: Int = 0,
+        normalizeWithSpec: Boolean = false
     ) {
         require(outBuffer.size == expectedBufferSize) {
             "Output buffer size ${outBuffer.size} != expected $expectedBufferSize"
         }
         val scale = if (normalize) INV_255 else 1f
+        val meanR = inputSpec.mean[0]
+        val meanG = inputSpec.mean[1]
+        val meanB = inputSpec.mean[2]
+        val invStdR = 1f / inputSpec.std[0]
+        val invStdG = 1f / inputSpec.std[1]
+        val invStdB = 1f / inputSpec.std[2]
         val yMax = yPlane.size - 1
         val uMax = uPlane.size - 1
         val vMax = vPlane.size - 1
@@ -193,9 +203,15 @@ class YuvToRgbTensorConverter(
                 val g = (y - ((352 * u + 731 * v) shr 10)).coerceIn(0, 255)
                 val b = (y + ((1815 * u) shr 10)).coerceIn(0, 255)
 
-                outBuffer[outIdx++] = r * scale
-                outBuffer[outIdx++] = g * scale
-                outBuffer[outIdx++] = b * scale
+                if (normalizeWithSpec) {
+                    outBuffer[outIdx++] = (r - meanR) * invStdR
+                    outBuffer[outIdx++] = (g - meanG) * invStdG
+                    outBuffer[outIdx++] = (b - meanB) * invStdB
+                } else {
+                    outBuffer[outIdx++] = r * scale
+                    outBuffer[outIdx++] = g * scale
+                    outBuffer[outIdx++] = b * scale
+                }
             }
         }
     }

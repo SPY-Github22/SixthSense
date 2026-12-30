@@ -44,7 +44,10 @@ import com.sixthsense.app.perception.DepthEstimator
 import com.sixthsense.app.perception.FakeDepthEstimator
 import com.sixthsense.app.perception.FakeObstacleDetector
 import com.sixthsense.app.perception.FrameDownscaler
+import com.sixthsense.app.perception.FrameQuality
+import com.sixthsense.app.perception.FrameQualityGate
 import com.sixthsense.app.perception.FrameThrottlePolicy
+import com.sixthsense.app.perception.HazardFusionEngine
 import com.sixthsense.app.perception.LiteRtDepthEstimator
 import com.sixthsense.app.perception.LiteRtObstacleDetector
 import com.sixthsense.app.perception.ObstacleDetector
@@ -112,6 +115,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private lateinit var proximityRouter: ProximityAudioRouter
     private lateinit var hapticVocabulary: HapticVocabulary
     private lateinit var zoneAggregator: SpatialZoneAggregator
+    private lateinit var frameQualityGate: FrameQualityGate
+    private lateinit var hazardFusionEngine: HazardFusionEngine
     private lateinit var cameraPipeline: CameraPipelineManager
 
     private val modelLoaderExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -142,6 +147,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private var lastFrameTimeNs: Long = 0L
     private var lastJpegSnapshotMs: Long = 0L
     private var lastDiagLogMs: Long = 0L
+    private var lastMidasLogMs: Long = 0L
+    private var wasOccluded: Boolean = false
     private var autoCalibratedMiDaS: Boolean = false
     private var usingFallbackModel: Boolean = true
     private var isStarted: Boolean = false
@@ -158,6 +165,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         headingTracker = HeadingTracker(this)
         proximityRouter = ProximityAudioRouter.create(this)
         zoneAggregator = SpatialZoneAggregator(dropOffDeltaMeters = 0.65f)
+        frameQualityGate = FrameQualityGate()
+        hazardFusionEngine = HazardFusionEngine()
         clearancePlanner = LateralClearancePlanner()
         pathGuidanceEngine = PathGuidanceEngine(
             minGlobalSpokenGapMs = 1_800L,
@@ -215,6 +224,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
             imuFusionEngine.start()
             headingTracker.start()
+            frameQualityGate.reset()
+            wasOccluded = false
             pathGuidanceEngine.reset()
             proximityRouter.start()
             try {
@@ -321,8 +332,87 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             uPlaneBuf = copyPlane(uPlane, uPlaneBuf)
             vPlaneBuf = copyPlane(vPlane, vPlaneBuf)
 
-            // Always refresh JPEG snapshot periodically so Layer 2 ASK SCENE has a fresh frame
             val nowMs = startNs / 1_000_000L
+
+            // Check camera occlusion / lens cover / pitch darkness BEFORE running depth or object models.
+            // Prevents MiDaS from hallucinating fake obstacles/clear-path depth on a blocked lens
+            // and protects autoCalibratedMiDaS from calibrating on garbage noise.
+            val qualityResult = frameQualityGate.evaluate(
+                yPlane = yPlaneBuf,
+                width = imageProxy.width,
+                height = imageProxy.height,
+                rowStride = yPlane.rowStride
+            )
+            if (qualityResult.quality != FrameQuality.GOOD) {
+                if (!wasOccluded) {
+                    wasOccluded = true
+                    hapticController.cancel()
+                    try {
+                        vibrator.vibrate(VibrationEffect.createOneShot(45L, 140))
+                    } catch (_: Throwable) {
+                    }
+                }
+                val currentHeading = headingTracker.headingDeg.value
+                val guidance = pathGuidanceEngine.evaluate(
+                    zoneDistancesM = emptyMap(),
+                    hazards = emptyList(),
+                    imuState = imuState,
+                    bypassStationaryGate = bypassStationaryGate,
+                    timestampMs = nowMs,
+                    frameQuality = qualityResult.quality
+                )
+                if (guidance.shouldSpeak) {
+                    _spokenGuidance.tryEmit(guidance.spokenText)
+                }
+                val endNs = System.nanoTime()
+                val latencyMs = (endNs - startNs) / 1_000_000f
+                val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
+                    1_000_000_000f / (endNs - lastFrameTimeNs).toFloat()
+                } else {
+                    0f
+                }
+                lastFrameTimeNs = endNs
+                if (nowMs - lastDiagLogMs >= 1000L) {
+                    lastDiagLogMs = nowMs
+                    Log.d(
+                        TAG,
+                        "L1 quality=${qualityResult.quality} raw=${qualityResult.rawQuality} " +
+                            "meanY=${String.format("%.1f", qualityResult.meanY)} " +
+                            "stdY=${String.format("%.1f", qualityResult.stdY)} " +
+                            "spread=${qualityResult.spreadY} steer=${guidance.action}"
+                    )
+                }
+                _telemetry.value = NavigationTelemetry(
+                    isRunning = true,
+                    fps = fps,
+                    latencyMs = latencyMs,
+                    imuState = imuState,
+                    zoneDistancesM = SpatialZone.entries.associateWith { Float.POSITIVE_INFINITY },
+                    activeHazard = null,
+                    audioRoute = proximityRouter.currentRoute.value,
+                    usingFallbackModel = usingFallbackModel,
+                    isDepthReal = depthEstimator.isRealModel,
+                    isObstacleReal = obstacleDetector.isRealModel,
+                    isAsrReady = _telemetry.value.isAsrReady,
+                    hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+                    calibrationScale = depthEstimator.calibrator.scale,
+                    suppressionReason = qualityResult.quality.name,
+                    bypassStationaryGate = bypassStationaryGate,
+                    headingDeg = currentHeading,
+                    guidanceAction = guidance.action,
+                    guidanceText = guidance.spokenText,
+                    activeGoalLabel = activeGoal?.label
+                )
+                return
+            }
+
+            if (wasOccluded) {
+                wasOccluded = false
+                zoneAggregator.reset()
+                Log.i(TAG, "Camera uncovered (meanY=${String.format("%.1f", qualityResult.meanY)} stdY=${String.format("%.1f", qualityResult.stdY)}); resuming perception")
+            }
+
+            // Always refresh JPEG snapshot periodically so Layer 2 ASK SCENE has a fresh frame
             if (nowMs - lastJpegSnapshotMs >= 500L) {
                 lastJpegSnapshotMs = nowMs
                 encodeSnapshotJpeg(yPlaneBuf, uPlaneBuf, vPlaneBuf, imageProxy.width, imageProxy.height)?.let { bytes ->
@@ -348,7 +438,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 uvRowStride = uPlane.rowStride,
                 uvPixelStride = uPlane.pixelStride,
                 outBuffer = localRgb,
-                rotationDegrees = rotDeg
+                rotationDegrees = rotDeg,
+                normalizeWithSpec = true
             )
 
             val depthEstimatorLocal = depthEstimator
@@ -385,7 +476,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                     java.util.Arrays.sort(samples, 0, sCount)
                     val medianRaw = samples[sCount / 2]
                     lastLowerZoneMedianRaw = medianRaw
-                    if (!autoCalibratedMiDaS && medianRaw > 20f) {
+                    if (!autoCalibratedMiDaS && medianRaw > 20f && qualityResult.stdY >= 14f) {
                         val scale = 2.8f * (medianRaw + depthEstimatorLocal.calibrator.epsilon)
                         depthEstimatorLocal.calibrator.calibrateFromGroundPlane(
                             lowerZoneMedianDisparity = medianRaw,
@@ -399,13 +490,14 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                         )
                         autoCalibratedMiDaS = true
                     }
-                    if (nowMs - lastDiagLogMs >= 2000L) {
-                        lastDiagLogMs = nowMs
+                    if (nowMs - lastMidasLogMs >= 2000L) {
+                        lastMidasLogMs = nowMs
                         Log.d(
                             TAG,
                             "MiDaS raw min=${String.format("%.1f", minRaw)} med=${String.format("%.1f", medianRaw)} " +
                                 "max=${String.format("%.1f", maxRaw)} scale=${String.format("%.1f", depthEstimatorLocal.calibrator.scale)} " +
-                                "stat=${imuState.isStationary} pitch=${String.format("%.1f", imuState.pitchDeg)}"
+                                "stat=${imuState.isStationary} pitch=${String.format("%.1f", imuState.pitchDeg)} " +
+                                "meanY=${String.format("%.0f", qualityResult.meanY)} stdY=${String.format("%.0f", qualityResult.stdY)}"
                         )
                     }
                 }
@@ -442,8 +534,9 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             }
 
             val aggregation = zoneAggregator.process(depthFrame, imuState)
+            val fusedHazards = hazardFusionEngine.fuse(detections, depthFrame, aggregation.hazards)
             val outcome = hapticController.dispatchHighestPriorityWithOutcome(
-                events = aggregation.hazards,
+                events = fusedHazards,
                 imuState = imuState,
                 bypassStationaryGate = bypassStationaryGate
             )
@@ -456,7 +549,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             val hProfile = clearancePlanner.computeHorizontalDepthProfile(depthFrame)
             val guidance: GuidanceInstruction = pathGuidanceEngine.evaluate(
                 zoneDistancesM = aggregation.zoneDistancesM,
-                hazards = aggregation.hazards,
+                hazards = fusedHazards,
                 imuState = imuState,
                 goalBearingDeltaDeg = goalDelta,
                 goalDistanceM = goal?.remainingDistanceM,
@@ -464,7 +557,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 timestampMs = nowMs,
                 detectedObstacles = detections,
                 horizontalDepthProfile = hProfile,
-                activeGoalLabel = goal?.label
+                activeGoalLabel = goal?.label,
+                frameQuality = FrameQuality.GOOD
             )
             if (guidance.shouldSpeak) {
                 _spokenGuidance.tryEmit(guidance.spokenText)
@@ -499,7 +593,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 latencyMs = latencyMs,
                 imuState = imuState,
                 zoneDistancesM = aggregation.zoneDistancesM,
-                activeHazard = dispatched ?: aggregation.hazards.firstOrNull(),
+                activeHazard = dispatched ?: fusedHazards.firstOrNull(),
                 audioRoute = proximityRouter.currentRoute.value,
                 usingFallbackModel = usingFallbackModel,
                 isDepthReal = depthEstimator.isRealModel,

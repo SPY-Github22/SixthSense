@@ -5,9 +5,11 @@ import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
 import com.sixthsense.app.perception.DetectedObstacle
+import com.sixthsense.app.perception.FrameQuality
 import kotlin.math.abs
 
 enum class SteeringAction {
+    CAMERA_BLOCKED,
     STOP_DROP_OFF,
     DUCK_OVERHEAD,
     STOP_BLOCKED,
@@ -66,7 +68,8 @@ class PathGuidanceEngine(
         timestampMs: Long,
         detectedObstacles: List<DetectedObstacle> = emptyList(),
         horizontalDepthProfile: FloatArray? = null,
-        activeGoalLabel: String? = null
+        activeGoalLabel: String? = null,
+        frameQuality: FrameQuality = FrameQuality.GOOD
     ): GuidanceInstruction {
         val left = finiteOrClear(zoneDistancesM[SpatialZone.LEFT])
         val center = finiteOrClear(zoneDistancesM[SpatialZone.CENTER])
@@ -83,6 +86,22 @@ class PathGuidanceEngine(
         val goalName = activeGoalLabel?.takeIf { it.isNotBlank() } ?: "goal"
 
         val (action, text, urgency) = when {
+            frameQuality == FrameQuality.BLOCKED -> {
+                Triple(
+                    SteeringAction.CAMERA_BLOCKED,
+                    "Camera blocked. Uncover the lens to continue navigation.",
+                    3
+                )
+            }
+
+            frameQuality == FrameQuality.TOO_DARK -> {
+                Triple(
+                    SteeringAction.CAMERA_BLOCKED,
+                    "Too dark to see clearly. Move to better light or check the lens.",
+                    3
+                )
+            }
+
             goalDistanceM != null && goalDistanceM.isFinite() && goalDistanceM <= arrivalRadiusM -> {
                 Triple(SteeringAction.ARRIVED_GOAL, "Arrived at $goalName, within ${arrivalRadiusM.toInt()} meters.", 3)
             }
@@ -222,7 +241,7 @@ class PathGuidanceEngine(
             pendingAction = action
             pendingCount = 1
         }
-        val confirmed = if (lastAction == null) true else pendingCount >= minConfirmCount
+        val confirmed = if (lastAction == null || action == SteeringAction.CAMERA_BLOCKED) true else pendingCount >= minConfirmCount
 
         val shouldSpeak = confirmed && shouldEmitSpeech(action, urgency, timestampMs)
         if (shouldSpeak) {
@@ -262,11 +281,15 @@ class PathGuidanceEngine(
 
         if (action != lastAction) {
             // Immediate announcement when state changes to a meaningful instruction, respecting global anti-chatter gap
-            if (elapsed < minGlobalSpokenGapMs && action != SteeringAction.STOP_DROP_OFF) return false
+            if (elapsed < minGlobalSpokenGapMs &&
+                action != SteeringAction.STOP_DROP_OFF &&
+                action != SteeringAction.CAMERA_BLOCKED
+            ) return false
             return urgency >= 2 || elapsed >= 800L
         }
 
         val minRepeatMs = when (action) {
+            SteeringAction.CAMERA_BLOCKED,
             SteeringAction.STOP_DROP_OFF,
             SteeringAction.DUCK_OVERHEAD,
             SteeringAction.STOP_BLOCKED,

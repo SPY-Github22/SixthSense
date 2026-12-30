@@ -5,7 +5,9 @@ import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
 import com.sixthsense.app.perception.BoundingBox
 import com.sixthsense.app.perception.DetectedObstacle
+import com.sixthsense.app.perception.FrameQuality
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -94,5 +96,43 @@ class PrecisionGuidanceTest {
         assertTrue("Expected meter shift 'about' in '$t'", t.contains("about"))
         assertTrue("Expected destination clearance 'clear for' in '$t'", t.contains("clear for"))
         assertTrue("Expected goal follow-up 'MG Road Metro' in '$t'", t.contains("MG Road Metro"))
+    }
+
+    @Test
+    fun cameraBlockedAndTooDarkPreemptStationaryAndRandomGuidance() {
+        val guidance = PathGuidanceEngine(minGlobalSpokenGapMs = 1_800L, minConfirmCount = 2)
+        val stationary = ImuState(isStationary = true)
+
+        val blocked = guidance.evaluate(
+            zoneDistancesM = zones(center = 1.1f),
+            hazards = emptyList(),
+            imuState = stationary,
+            timestampMs = 1_000L,
+            frameQuality = FrameQuality.BLOCKED
+        )
+        assertEquals(SteeringAction.CAMERA_BLOCKED, blocked.action)
+        assertTrue(blocked.shouldSpeak)
+        assertTrue("Expected uncover prompt in '${blocked.spokenText}'", blocked.spokenText.contains("Camera blocked"))
+
+        val repeatSoon = guidance.evaluate(
+            zoneDistancesM = emptyMap(),
+            hazards = emptyList(),
+            imuState = stationary,
+            timestampMs = 2_000L,
+            frameQuality = FrameQuality.BLOCKED
+        )
+        assertEquals(SteeringAction.CAMERA_BLOCKED, repeatSoon.action)
+        assertFalse("Should not spam CAMERA_BLOCKED inside 5s cooldown", repeatSoon.shouldSpeak)
+
+        val repeatLater = guidance.evaluate(
+            zoneDistancesM = emptyMap(),
+            hazards = emptyList(),
+            imuState = stationary,
+            timestampMs = 6_500L,
+            frameQuality = FrameQuality.TOO_DARK
+        )
+        assertEquals(SteeringAction.CAMERA_BLOCKED, repeatLater.action)
+        assertTrue(repeatLater.shouldSpeak)
+        assertTrue("Expected low-light prompt in '${repeatLater.spokenText}'", repeatLater.spokenText.contains("Too dark"))
     }
 }
