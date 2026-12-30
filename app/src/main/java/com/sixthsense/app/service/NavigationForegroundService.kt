@@ -159,7 +159,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         pathGuidanceEngine = PathGuidanceEngine(
             minGlobalSpokenGapMs = 1_800L,
             minConfirmCount = 2,
-            headAlertDistanceM = 1.65f
+            headAlertDistanceM = 1.35f,
+            avoidOverheadWhenClear = true
         )
         activeCalibrator = depthEstimator.calibrator
 

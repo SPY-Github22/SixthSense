@@ -110,11 +110,17 @@ class ChestHeightWalkSimulationTest {
         val s4 = step(400, zones(left = 1.6f, center = 1.3f, right = 3.2f), listOf(centerHazard), imu)
         assertEquals(SteeringAction.STEP_RIGHT, s4.action)
 
-        // 5. Low overhanging awning (HEAD_HEIGHT 1.4m) -> Duck critical preemption!
+        // 5. Low overhanging awning (HEAD_HEIGHT 1.4m):
+        //    - When sides are open, steer AROUND for a clear path (do NOT force user to duck!)
         val headHazard = HazardEvent(SpatialZone.UPPER_HEAD, HazardType.HEAD_HEIGHT, 1.4f, 0.95f, nowMs * 1_000_000L)
-        val s5 = step(120, zones(upper = 1.4f), listOf(headHazard), imu)
+        val s5a = step(120, zones(upper = 1.4f, left = 3.2f, right = 1.9f), listOf(headHazard), imu)
+        assertEquals(SteeringAction.STEP_LEFT, s5a.action)
+        assertTrue("Expected clear-path sidestep instead of duck: '${s5a.spokenText}'", s5a.spokenText.contains("left", ignoreCase = true))
+        //    - When BOTH sides are blocked too, emit calm DUCK_OVERHEAD ("Watch your head...")
+        val s5 = step(120, zones(upper = 1.4f, left = 1.0f, right = 1.0f), listOf(headHazard), imu)
         assertEquals(SteeringAction.DUCK_OVERHEAD, s5.action)
         assertTrue(s5.shouldSpeak)
+        assertTrue(s5.spokenText.contains("Watch your head", ignoreCase = true))
 
         // 6. Open drain drop-off detected via real SpatialZoneAggregator pitch-compensated math
         val tiltedImu = imu.copy(pitchDeg = -22f)

@@ -48,7 +48,8 @@ class PathGuidanceEngine(
     private val clearReassuranceMs: Long = 15_000L,
     private val minGlobalSpokenGapMs: Long = 0L,
     private val minConfirmCount: Int = 1,
-    private val headAlertDistanceM: Float = 2.2f
+    private val headAlertDistanceM: Float = 2.2f,
+    private val avoidOverheadWhenClear: Boolean = true
 ) {
     private var lastAction: SteeringAction? = null
     private var pendingAction: SteeringAction? = null
@@ -88,11 +89,24 @@ class PathGuidanceEngine(
 
             headHazard != null -> {
                 val objName = headObj?.label?.replaceFirstChar { it.uppercase() } ?: "Low obstacle"
-                Triple(
-                    SteeringAction.DUCK_OVERHEAD,
-                    String.format("Duck. %s at %.1f meters.", objName, headHazard.distanceM),
-                    3
-                )
+                val canSidestep = avoidOverheadWhenClear && (left >= sideOpenThresholdM || right >= sideOpenThresholdM)
+                if (canSidestep) {
+                    val chooseRight = chooseRightSide(left, right, goalBearingDeltaDeg)
+                    val side = if (chooseRight) "right" else "left"
+                    val action = if (chooseRight) SteeringAction.STEP_RIGHT else SteeringAction.STEP_LEFT
+                    val stepHint = estimateSteps(headObj?.boundingBox, headHazard.distanceM)
+                    Triple(
+                        action,
+                        String.format("%s ahead. Move %s %s for a clear path.", objName, stepHint, side),
+                        2
+                    )
+                } else {
+                    Triple(
+                        SteeringAction.DUCK_OVERHEAD,
+                        String.format("Watch your head. %s at %.1f meters.", objName, headHazard.distanceM),
+                        3
+                    )
+                }
             }
 
             imuState.isStationary && !bypassStationaryGate -> {
