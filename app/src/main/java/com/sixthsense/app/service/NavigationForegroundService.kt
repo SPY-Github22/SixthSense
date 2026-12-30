@@ -30,12 +30,18 @@ import com.sixthsense.app.core.model.SpatialZone
 import com.sixthsense.app.haptics.HapticController
 import com.sixthsense.app.haptics.HapticVocabulary
 import com.sixthsense.app.perception.CameraPipelineManager
+import com.sixthsense.app.perception.DepthCalibrationMode
+import com.sixthsense.app.perception.DepthCalibrator
 import com.sixthsense.app.perception.DepthEstimator
 import com.sixthsense.app.perception.FakeDepthEstimator
+import com.sixthsense.app.perception.FakeObstacleDetector
 import com.sixthsense.app.perception.FrameThrottlePolicy
 import com.sixthsense.app.perception.LiteRtDepthEstimator
+import com.sixthsense.app.perception.LiteRtObstacleDetector
+import com.sixthsense.app.perception.ObstacleDetector
 import com.sixthsense.app.perception.SpatialZoneAggregator
 import com.sixthsense.app.perception.YuvToRgbTensorConverter
+import com.sixthsense.app.reasoning.SherpaOnnxLoader
 import com.sixthsense.app.sensors.AudioRoute
 import com.sixthsense.app.sensors.ImuFusionEngine
 import com.sixthsense.app.sensors.ProximityAudioRouter
@@ -53,7 +59,12 @@ data class NavigationTelemetry(
     val zoneDistancesM: Map<SpatialZone, Float> = SpatialZone.entries.associateWith { Float.POSITIVE_INFINITY },
     val activeHazard: HazardEvent? = null,
     val audioRoute: AudioRoute = AudioRoute.HELD_PRIVATE,
-    val usingFallbackModel: Boolean = false
+    val usingFallbackModel: Boolean = false,
+    val isDepthReal: Boolean = false,
+    val isObstacleReal: Boolean = false,
+    val isAsrReady: Boolean = false,
+    val hapticsSupportsPrimitives: Boolean = false,
+    val calibrationScale: Float = DepthCalibrator.DEFAULT_SCALE
 )
 
 /**
@@ -70,6 +81,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private lateinit var hapticController: HapticController
     private lateinit var proximityRouter: ProximityAudioRouter
     private lateinit var depthEstimator: DepthEstimator
+    private lateinit var obstacleDetector: ObstacleDetector
+    private lateinit var hapticVocabulary: HapticVocabulary
     private lateinit var zoneAggregator: SpatialZoneAggregator
     private lateinit var yuvConverter: YuvToRgbTensorConverter
     private lateinit var cameraPipeline: CameraPipelineManager
@@ -89,18 +102,32 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         createNotificationChannel()
 
         val vibrator = resolveVibrator(this)
-        hapticController = HapticController(vibrator, HapticVocabulary(vibrator))
+        hapticVocabulary = HapticVocabulary(vibrator)
+        hapticController = HapticController(vibrator, hapticVocabulary)
         imuFusionEngine = ImuFusionEngine(this)
         proximityRouter = ProximityAudioRouter.create(this)
         zoneAggregator = SpatialZoneAggregator()
-        yuvConverter = YuvToRgbTensorConverter(
-            targetWidth = LiteRtDepthEstimator.DEFAULT_DEPTH_WIDTH,
-            targetHeight = LiteRtDepthEstimator.DEFAULT_DEPTH_HEIGHT
-        )
+
+        val modelsDir = File(filesDir, AppConfig.MODELS_DIR_NAME)
+        val depthModelFile = File(modelsDir, AppConfig.DEPTH_MODEL_FILENAME)
+        val obstacleModelFile = File(modelsDir, AppConfig.OBSTACLE_MODEL_FILENAME)
+        val asrDir = File(modelsDir, "asr")
+
+        depthEstimator = initDepthEstimatorWithDevFallback(depthModelFile)
+        obstacleDetector = initObstacleDetectorWithDevFallback(obstacleModelFile)
+        activeCalibrator = depthEstimator.calibrator
+
+        yuvConverter = YuvToRgbTensorConverter(depthEstimator.inputSpec)
         rgbBuffer = FloatArray(yuvConverter.expectedBufferSize)
 
-        val modelFile = File(File(filesDir, AppConfig.MODELS_DIR_NAME), AppConfig.DEPTH_MODEL_FILENAME)
-        depthEstimator = initDepthEstimatorWithDevFallback(modelFile)
+        val asrReady = SherpaOnnxLoader.isAarPresent() && SherpaOnnxLoader.hasAsrModels(asrDir)
+        _telemetry.value = _telemetry.value.copy(
+            isDepthReal = depthEstimator.isRealModel,
+            isObstacleReal = obstacleDetector.isRealModel,
+            isAsrReady = asrReady,
+            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+            calibrationScale = depthEstimator.calibrator.scale
+        )
 
         cameraPipeline = CameraPipelineManager(
             throttlePolicy = FrameThrottlePolicy(),
@@ -194,12 +221,20 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             zoneDistancesM = aggregation.zoneDistancesM,
             activeHazard = dispatched ?: aggregation.hazards.firstOrNull(),
             audioRoute = proximityRouter.currentRoute.value,
-            usingFallbackModel = usingFallbackModel
+            usingFallbackModel = usingFallbackModel,
+            isDepthReal = depthEstimator.isRealModel,
+            isObstacleReal = obstacleDetector.isRealModel,
+            isAsrReady = _telemetry.value.isAsrReady,
+            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+            calibrationScale = depthEstimator.calibrator.scale
         )
     }
 
     private fun initDepthEstimatorWithDevFallback(modelFile: File): DepthEstimator {
-        val real = LiteRtDepthEstimator(modelFile)
+        val real = LiteRtDepthEstimator(
+            modelFile = modelFile,
+            calibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE)
+        )
         return try {
             real.initialize()
             usingFallbackModel = false
@@ -207,6 +242,16 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         } catch (_: Throwable) {
             usingFallbackModel = true
             FakeDepthEstimator().apply { initialize() }
+        }
+    }
+
+    private fun initObstacleDetectorWithDevFallback(modelFile: File): ObstacleDetector {
+        val real = LiteRtObstacleDetector(modelFile = modelFile)
+        return try {
+            real.initialize()
+            real
+        } catch (_: Throwable) {
+            FakeObstacleDetector().apply { initialize() }
         }
     }
 
@@ -262,6 +307,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             isStarted = false
         }
         depthEstimator.close()
+        obstacleDetector.close()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         _telemetry.value = _telemetry.value.copy(isRunning = false, activeHazard = null, fps = 0f)
@@ -326,6 +372,19 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
         private val _latestFrameJpeg = MutableStateFlow<ByteArray?>(null)
         val latestFrameJpeg: StateFlow<ByteArray?> = _latestFrameJpeg.asStateFlow()
+
+        @Volatile
+        private var activeCalibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE)
+
+        fun calibrateGroundPlaneFromCurrentTelemetry(defaultDisparity: Float = 0.5f): Float {
+            val pitchDeg = _telemetry.value.imuState.pitchDeg.takeIf { kotlin.math.abs(it) >= 5f } ?: -30f
+            val updatedScale = activeCalibrator.calibrateFromGroundPlane(
+                lowerZoneMedianDisparity = defaultDisparity,
+                pitchDeg = pitchDeg
+            )
+            _telemetry.value = _telemetry.value.copy(calibrationScale = updatedScale)
+            return updatedScale
+        }
 
         fun startService(context: Context) {
             val intent = Intent(context, NavigationForegroundService::class.java)

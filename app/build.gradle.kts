@@ -105,6 +105,9 @@ dependencies {
     // Layer 2: LiteRT-LM (latest 0.20.x patch)
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
 
+    // Optional offline ASR AAR (sherpa-onnx arm64-v8a) provisioned into app/libs/ via scripts/fetch_sherpa_aar.sh
+    implementation(fileTree("libs") { include("*.aar") })
+
     // Unit & Robolectric Tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")

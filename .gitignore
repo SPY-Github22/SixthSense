@@ -1,5 +1,6 @@
 *.iml
 .gradle/
+.kotlin/
 /local.properties
 /.idea/
 .DS_Store
@@ -8,6 +9,11 @@
 /captures/
 .externalNativeBuild/
 .cxx/
+models/
+app/libs/*.aar
+!app/libs/.gitkeep
+profiling_logs/
+benchmarks/device_report.txt
 *.apk
 *.aab
 *.ap_
@@ -15,5 +21,6 @@
 *.litertlm
 *.tflite
 *.onnx
+*.aar
 *.bin
 !gradle/wrapper/gradle-wrapper.jar

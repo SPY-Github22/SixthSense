@@ -1,12 +1,21 @@
 package com.sixthsense.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.os.Build
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.sixthsense.app.audio.OfflineTtsEngine
 import com.sixthsense.app.core.config.AppConfig
+import com.sixthsense.app.core.model.HazardEvent
+import com.sixthsense.app.core.model.HazardType
+import com.sixthsense.app.core.model.SpatialZone
+import com.sixthsense.app.haptics.HapticVocabulary
 import com.sixthsense.app.reasoning.LiteRtLmManager
 import com.sixthsense.app.reasoning.SceneQueryUseCase
+import com.sixthsense.app.reasoning.SherpaOnnxLoader
 import com.sixthsense.app.reasoning.VlmState
 import com.sixthsense.app.service.NavigationForegroundService
 import com.sixthsense.app.service.NavigationTelemetry
@@ -27,17 +36,20 @@ data class NavigationUiState(
 )
 
 /**
- * Connects foreground service telemetry, on-demand Layer 2 VLM stream, and private TTS.
+ * Connects foreground service telemetry, on-demand Layer 2 VLM stream, private TTS,
+ * and hardware self-test controls inside the Developer Debug Overlay.
  * CRITICAL: Dispatches LiteRtLmManager.shutdown() OFF viewModelScope in onCleared().
  */
 class NavigationViewModel(
     application: Application
 ) : AndroidViewModel(application) {
 
-    private val modelFile = File(
-        File(application.filesDir, AppConfig.MODELS_DIR_NAME),
-        AppConfig.VLM_MODEL_FILENAME
-    )
+    private val modelsDir = File(application.filesDir, AppConfig.MODELS_DIR_NAME)
+    private val modelFile = File(modelsDir, AppConfig.VLM_MODEL_FILENAME)
+    private val asrDir = File(modelsDir, "asr")
+
+    private val vibrator: Vibrator = resolveVibrator(application)
+    private val hapticVocabulary = HapticVocabulary(vibrator)
 
     private val liteRtLmManager = LiteRtLmManager(modelFile = modelFile)
     private val sceneQueryUseCase = SceneQueryUseCase(
@@ -46,7 +58,14 @@ class NavigationViewModel(
     )
     private val ttsEngine = OfflineTtsEngine(application)
 
-    private val _uiState = MutableStateFlow(NavigationUiState())
+    private val _uiState = MutableStateFlow(
+        NavigationUiState(
+            telemetry = NavigationTelemetry(
+                hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
+                isAsrReady = SherpaOnnxLoader.isAarPresent() && SherpaOnnxLoader.hasAsrModels(asrDir)
+            )
+        )
+    )
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
 
     private var activeQueryJob: Job? = null
@@ -64,7 +83,9 @@ class NavigationViewModel(
                         else -> "Path clear. Monitoring ahead."
                     }
                     state.copy(
-                        telemetry = telemetry,
+                        telemetry = telemetry.copy(
+                            hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives
+                        ),
                         statusAnnouncement = announcement
                     )
                 }
@@ -92,6 +113,31 @@ class NavigationViewModel(
         _uiState.update { it.copy(debugOverlayEnabled = !it.debugOverlayEnabled) }
     }
 
+    fun triggerHapticTest(zone: SpatialZone, type: HazardType) {
+        val event = HazardEvent(
+            zone = zone,
+            type = type,
+            distanceM = 1.0f,
+            confidence = 1.0f,
+            timestampNs = System.nanoTime()
+        )
+        val pattern = hapticVocabulary.buildPattern(event) ?: return
+        vibrator.vibrate(pattern.effect)
+        _uiState.update {
+            it.copy(statusAnnouncement = "Haptic test fired: ${type.name} ${zone.name}")
+        }
+    }
+
+    fun triggerGroundCalibration() {
+        val newScale = NavigationForegroundService.calibrateGroundPlaneFromCurrentTelemetry()
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(calibrationScale = newScale),
+                statusAnnouncement = String.format("Ground calibrated. Scale %.2f", newScale)
+            )
+        }
+    }
+
     fun triggerSceneQuery(explicitPrompt: String? = null) {
         activeQueryJob?.cancel()
         ttsEngine.stop()
@@ -100,7 +146,7 @@ class NavigationViewModel(
         activeQueryJob = viewModelScope.launch {
             val builder = StringBuilder()
             try {
-                val tokenFlow = sceneQueryUseCase.query(explicitPrompt = explicitPrompt)
+                val tokenFlow = sceneQueryUseCase.query(explicitPrompt = explicitPrompt, captureVoiceQuery = explicitPrompt == null)
                 ttsEngine.speakStream(
                     tokens = tokenFlow,
                     routeProvider = { _uiState.value.telemetry.audioRoute },
@@ -136,5 +182,15 @@ class NavigationViewModel(
         ttsEngine.shutdown()
         // Never run LiteRT-LM cleanup inside viewModelScope — shutdown executes on LiteRtLmThread.
         liteRtLmManager.shutdown(awaitCompletion = false)
+    }
+
+    private fun resolveVibrator(context: Context): Vibrator {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            manager.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
     }
 }

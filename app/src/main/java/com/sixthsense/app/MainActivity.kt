@@ -45,7 +45,9 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     onToggleNavigation = { viewModel.toggleNavigation() },
                     onTriggerSceneQuery = { viewModel.triggerSceneQuery() },
-                    onToggleDebugOverlay = { viewModel.toggleDebugOverlay() }
+                    onToggleDebugOverlay = { viewModel.toggleDebugOverlay() },
+                    onTriggerHapticTest = { zone, type -> viewModel.triggerHapticTest(zone, type) },
+                    onCalibrateGroundPlane = { viewModel.triggerGroundCalibration() }
                 )
             }
         }

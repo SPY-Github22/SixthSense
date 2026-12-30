@@ -16,6 +16,10 @@ One job: track phase-gated verification status, inputs, and invariants for Sixth
 - Gate 5: pass (4/4 LiteRtLmManagerTest)
 - Gate 6: pass (4/4 SentenceChunkerTest + ProximityAudioRouterTest)
 - Gate 7: pass (35/35 unit + Robolectric Compose tests, lintDebug 0 errors, assembleDebug BUILD SUCCESSFUL, verify_device.sh bash -n exit 0)
+- Gate 8: pass (41/41 tests, .kotlin removed from Git, real tensor parity + calibration + fusion)
+- Gate 9: pass (46/46 tests, EnergyVad + SherpaOnnxAsrEngine + fetch_sherpa_aar.sh)
+- Gate 10: pass (46/46 tests, lintDebug 0 errors, assembleDebug exit 0, scripts bash -n exit 0)
+- Gate 11: in_progress
 
 ## Check
 ```bash

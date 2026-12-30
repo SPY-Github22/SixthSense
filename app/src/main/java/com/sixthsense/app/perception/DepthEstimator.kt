@@ -16,6 +16,8 @@ interface CompiledModelHandle : Closeable {
     fun createInputBufferCount(): Int
     fun createOutputBufferCount(): Int
     fun runFloat(input: FloatArray): FloatArray
+    fun runUint8(input: ByteArray): FloatArray =
+        throw UnsupportedOperationException("UINT8 inference not implemented by this handle")
 }
 
 interface CompiledModelLoader {
@@ -41,6 +43,12 @@ class LiteRtCompiledModelLoader : CompiledModelLoader {
                 return outputBuffers[0].readFloat()
             }
 
+            override fun runUint8(input: ByteArray): FloatArray {
+                inputBuffers[0].writeInt8(input)
+                model.run(inputBuffers, outputBuffers)
+                return outputBuffers[0].readFloat()
+            }
+
             override fun close() {
                 inputBuffers.forEach { it.close() }
                 outputBuffers.forEach { it.close() }
@@ -52,20 +60,26 @@ class LiteRtCompiledModelLoader : CompiledModelLoader {
 
 interface DepthEstimator : Closeable {
     val isReady: Boolean
+    val isRealModel: Boolean
     val activeAccelerator: Accelerator?
+    val inputSpec: ModelInputSpec
+    val calibrator: DepthCalibrator
     fun initialize()
     fun estimate(rgbInput: FloatArray, timestampNs: Long): DepthFrame
 }
 
 /**
  * LiteRT 2.5.0 CompiledModel monocular depth estimator.
+ * Defaults to standard MiDaS Small / Depth Anything V2 Small tensor spec (256x256 RGB).
  * Attempts GPU acceleration first with automatic logged fallback to CPU.
- * Pre-allocates and reuses input/output buffers once during initialization.
+ * Integrates [DepthCalibrator] and reuses pre-allocated output buffers on every frame.
  */
 class LiteRtDepthEstimator(
     private val modelFile: File,
     val outputWidth: Int = DEFAULT_DEPTH_WIDTH,
     val outputHeight: Int = DEFAULT_DEPTH_HEIGHT,
+    override val inputSpec: ModelInputSpec = ModelInputSpec.MIDAS_SMALL_256,
+    override val calibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.METRIC_DIRECT),
     private val modelLoader: CompiledModelLoader = LiteRtCompiledModelLoader(),
     private val logger: (String) -> Unit = {}
 ) : DepthEstimator {
@@ -73,8 +87,14 @@ class LiteRtDepthEstimator(
     private var modelHandle: CompiledModelHandle? = null
     private val reusableDepthMeters = FloatArray(outputWidth * outputHeight)
 
+    @Volatile
+    var lastRawOutput: FloatArray = FloatArray(0)
+        private set
+
     override val isReady: Boolean
         get() = modelHandle != null
+
+    override val isRealModel: Boolean = true
 
     override val activeAccelerator: Accelerator?
         get() = modelHandle?.accelerator
@@ -93,14 +113,14 @@ class LiteRtDepthEstimator(
             modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
         }
         modelHandle = handle
-        logger("DepthEstimator ready on ${handle.accelerator}")
+        logger("DepthEstimator ready on ${handle.accelerator} (${inputSpec.width}x${inputSpec.height})")
     }
 
     override fun estimate(rgbInput: FloatArray, timestampNs: Long): DepthFrame {
         val handle = checkNotNull(modelHandle) { "DepthEstimator must be initialized before estimate()" }
         val raw = handle.runFloat(rgbInput)
-        val copyLen = minOf(raw.size, reusableDepthMeters.size)
-        System.arraycopy(raw, 0, reusableDepthMeters, 0, copyLen)
+        lastRawOutput = raw
+        calibrator.calibrateInPlace(raw, reusableDepthMeters)
         return DepthFrame(
             width = outputWidth,
             height = outputHeight,
@@ -115,8 +135,8 @@ class LiteRtDepthEstimator(
     }
 
     companion object {
-        const val DEFAULT_DEPTH_WIDTH = 64
-        const val DEFAULT_DEPTH_HEIGHT = 48
+        const val DEFAULT_DEPTH_WIDTH = 256
+        const val DEFAULT_DEPTH_HEIGHT = 256
     }
 }
 
@@ -124,13 +144,16 @@ class LiteRtDepthEstimator(
  * Deterministic stub depth estimator for unit tests and dev preview without .tflite weights.
  */
 class FakeDepthEstimator(
-    private val outputWidth: Int = LiteRtDepthEstimator.DEFAULT_DEPTH_WIDTH,
-    private val outputHeight: Int = LiteRtDepthEstimator.DEFAULT_DEPTH_HEIGHT,
-    private val defaultDepthM: Float = 3.5f
+    private val outputWidth: Int = 64,
+    private val outputHeight: Int = 48,
+    private val defaultDepthM: Float = 3.5f,
+    override val inputSpec: ModelInputSpec = ModelInputSpec(width = 64, height = 48),
+    override val calibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.METRIC_DIRECT)
 ) : DepthEstimator {
     private val buffer = FloatArray(outputWidth * outputHeight) { defaultDepthM }
     override var isReady: Boolean = false
         private set
+    override val isRealModel: Boolean = false
     override val activeAccelerator: Accelerator = Accelerator.CPU
 
     var nextDepthM: Float

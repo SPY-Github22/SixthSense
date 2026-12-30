@@ -3,6 +3,8 @@ package com.sixthsense.app.perception
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
 
 class YuvToRgbTensorConverterTest {
 
@@ -56,6 +58,34 @@ class YuvToRgbTensorConverterTest {
     }
 
     @Test
+    fun uint8AndFloat32BufferModesWorkAt256And320WithBufferReuse() {
+        val srcW = 640
+        val srcH = 480
+        val yPlane = ByteArray(srcW * srcH) { 128.toByte() }
+        val uPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+        val vPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+
+        // 256x256 FLOAT32 normalized (MiDaS Small / Depth Anything V2 Small)
+        val depthConverter = YuvToRgbTensorConverter(ModelInputSpec.MIDAS_SMALL_256)
+        val floatBuf = FloatBuffer.allocate(depthConverter.expectedBufferSize)
+        repeat(2) {
+            depthConverter.convertIntoFloatBuffer(yPlane, uPlane, vPlane, srcW, srcH, srcW, srcW / 2, 1, floatBuf)
+            assertEquals(256 * 256 * 3, floatBuf.limit())
+            assertTrue(floatBuf.get(0).isFinite())
+        }
+
+        // 320x320 UINT8 (SSD-MobileNet / EfficientDet-Lite0)
+        val detConverter = YuvToRgbTensorConverter(ModelInputSpec.SSD_MOBILENET_320_UINT8)
+        val byteBuf = ByteBuffer.allocateDirect(detConverter.expectedBufferSize)
+        repeat(2) {
+            detConverter.convertIntoByteBuffer(yPlane, uPlane, vPlane, srcW, srcH, srcW, srcW / 2, 1, byteBuf)
+            assertEquals(320 * 320 * 3, byteBuf.limit())
+            val r = byteBuf.get(0).toInt() and 0xFF
+            assertEquals(128, r)
+        }
+    }
+
+    @Test
     fun benchmarkPreprocessingPlusAggregationUnder10msAverage() {
         val srcW = 640
         val srcH = 480
@@ -77,7 +107,6 @@ class YuvToRgbTensorConverterTest {
         )
         val imu = com.sixthsense.app.core.model.ImuState(pitchDeg = -10f)
 
-        // Warmup
         repeat(10) {
             converter.convertToFloatRgb(yPlane, uPlane, vPlane, srcW, srcH, srcW, srcW / 2, 1, rgbBuffer)
             aggregator.process(depthFrame, imu)

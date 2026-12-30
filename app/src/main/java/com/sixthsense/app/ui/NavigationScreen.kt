@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.SpatialZone
 
 private val BgBlack = Color(0xFF000000)
@@ -49,6 +51,8 @@ fun NavigationScreen(
     onToggleNavigation: () -> Unit,
     onTriggerSceneQuery: () -> Unit,
     onToggleDebugOverlay: () -> Unit,
+    onTriggerHapticTest: (SpatialZone, HazardType) -> Unit = { _, _ -> },
+    onCalibrateGroundPlane: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -183,13 +187,21 @@ fun NavigationScreen(
         }
 
         if (state.debugOverlayEnabled) {
-            DebugTelemetryOverlay(state = state)
+            DebugTelemetryOverlay(
+                state = state,
+                onTriggerHapticTest = onTriggerHapticTest,
+                onCalibrateGroundPlane = onCalibrateGroundPlane
+            )
         }
     }
 }
 
 @Composable
-private fun DebugTelemetryOverlay(state: NavigationUiState) {
+private fun DebugTelemetryOverlay(
+    state: NavigationUiState,
+    onTriggerHapticTest: (SpatialZone, HazardType) -> Unit,
+    onCalibrateGroundPlane: () -> Unit
+) {
     val telemetry = state.telemetry
     Column(
         modifier = Modifier
@@ -219,24 +231,143 @@ private fun DebugTelemetryOverlay(state: NavigationUiState) {
         }
         ZoneCell(SpatialZone.LOWER_GROUND, telemetry.zoneDistancesM[SpatialZone.LOWER_GROUND])
 
+        // Runtime Status Strip
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BgBlack, RoundedCornerShape(8.dp))
+                .border(1.dp, AmberDim, RoundedCornerShape(8.dp))
+                .padding(10.dp)
+                .testTag("runtime_status_strip"),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            val depthStatus = if (telemetry.isDepthReal) "REAL" else "FAKE"
+            val obstacleStatus = if (telemetry.isObstacleReal) "REAL" else "FAKE"
+            val asrStatus = if (telemetry.isAsrReady) "READY" else "FALLBACK"
+            val hapticsMode = if (telemetry.hapticsSupportsPrimitives) {
+                "Haptics: API31 Primitives"
+            } else {
+                "Haptics: Waveform Fallback"
+            }
+            Text(
+                text = "Depth: $depthStatus | Obstacle: $obstacleStatus",
+                color = TextLight,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "VLM: ${state.vlmState.name} | ASR: $asrStatus",
+                color = AmberPrimary,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "Audio: ${telemetry.audioRoute.name} | $hapticsMode",
+                color = TextLight,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "FPS: ${String.format("%.1f", telemetry.fps)} | Latency: ${String.format("%.1f", telemetry.latencyMs)} ms | Pitch: ${String.format("%.1f", telemetry.imuState.pitchDeg)}°",
+                color = TextLight,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = if (telemetry.imuState.isStationary) {
+                    "Motion: STATIONARY | Cal Scale: ${String.format("%.2f", telemetry.calibrationScale)}"
+                } else {
+                    "Motion: WALKING | Cal Scale: ${String.format("%.2f", telemetry.calibrationScale)}"
+                },
+                color = AmberDim,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        // Haptic Signature Tester
         Text(
-            text = "FPS: ${String.format("%.1f", telemetry.fps)} | LATENCY: ${String.format("%.1f", telemetry.latencyMs)} ms",
-            color = TextLight,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace
-        )
-        Text(
-            text = "IMU PITCH: ${String.format("%.1f", telemetry.imuState.pitchDeg)}° | " +
-                if (telemetry.imuState.isStationary) "STATIONARY" else "WALKING",
-            color = TextLight,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace
-        )
-        Text(
-            text = "VLM: ${state.vlmState.name} | AUDIO: ${telemetry.audioRoute.name}",
+            text = "HAPTIC SIGNATURE TESTER",
             color = AmberPrimary,
             fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            HapticTestButton("DROP_OFF", "Test drop-off haptic alert", "haptic_test_drop_off", Modifier.weight(1f)) {
+                onTriggerHapticTest(SpatialZone.LOWER_GROUND, HazardType.DROP_OFF)
+            }
+            HapticTestButton("HEAD_HEIGHT", "Test head-height haptic alert", "haptic_test_head_height", Modifier.weight(1f)) {
+                onTriggerHapticTest(SpatialZone.UPPER_HEAD, HazardType.HEAD_HEIGHT)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            HapticTestButton("LEFT", "Test left obstacle haptic pulse", "haptic_test_left", Modifier.weight(1f)) {
+                onTriggerHapticTest(SpatialZone.LEFT, HazardType.OBSTACLE)
+            }
+            HapticTestButton("CENTER", "Test center obstacle haptic pulse", "haptic_test_center", Modifier.weight(1f)) {
+                onTriggerHapticTest(SpatialZone.CENTER, HazardType.OBSTACLE)
+            }
+            HapticTestButton("RIGHT", "Test right obstacle haptic pulse", "haptic_test_right", Modifier.weight(1f)) {
+                onTriggerHapticTest(SpatialZone.RIGHT, HazardType.OBSTACLE)
+            }
+        }
+
+        // 1-Tap Ground Calibration Button
+        Button(
+            onClick = onCalibrateGroundPlane,
+            colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary, contentColor = BgBlack),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .testTag("calibrate_ground_button")
+                .semantics {
+                    contentDescription = "Calibrate ground plane depth scale using current IMU pitch"
+                }
+        ) {
+            Text(
+                text = "CALIBRATE GROUND PLANE",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun HapticTestButton(
+    label: String,
+    a11yDescription: String,
+    tag: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    OutlinedButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .border(1.dp, AmberDim, RoundedCornerShape(8.dp))
+            .testTag(tag)
+            .semantics {
+                contentDescription = a11yDescription
+            }
+    ) {
+        Text(
+            text = label,
+            color = AmberPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.Center
         )
     }
 }
