@@ -143,8 +143,7 @@ class PathGuidanceEngine(
             pendingAction = action
             pendingCount = 1
         }
-        val requiredConfirm = if (action == SteeringAction.STOP_DROP_OFF) maxOf(minConfirmCount, 2) else minConfirmCount
-        val confirmed = if (lastAction == null) true else pendingCount >= requiredConfirm
+        val confirmed = if (lastAction == null) true else pendingCount >= minConfirmCount
 
         val shouldSpeak = confirmed && shouldEmitSpeech(action, urgency, timestampMs)
         if (shouldSpeak) {
