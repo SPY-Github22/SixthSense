@@ -31,6 +31,7 @@ import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
 import com.sixthsense.app.guidance.CompassGeoMath
 import com.sixthsense.app.guidance.GuidanceInstruction
+import com.sixthsense.app.guidance.LateralClearancePlanner
 import com.sixthsense.app.guidance.NavigationGoal
 import com.sixthsense.app.guidance.PathGuidanceEngine
 import com.sixthsense.app.guidance.SteeringAction
@@ -105,6 +106,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private lateinit var vibrator: Vibrator
     private lateinit var imuFusionEngine: ImuFusionEngine
     private lateinit var headingTracker: HeadingTracker
+    private lateinit var clearancePlanner: LateralClearancePlanner
     private lateinit var pathGuidanceEngine: PathGuidanceEngine
     private lateinit var hapticController: HapticController
     private lateinit var proximityRouter: ProximityAudioRouter
@@ -156,11 +158,13 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         headingTracker = HeadingTracker(this)
         proximityRouter = ProximityAudioRouter.create(this)
         zoneAggregator = SpatialZoneAggregator(dropOffDeltaMeters = 0.65f)
+        clearancePlanner = LateralClearancePlanner()
         pathGuidanceEngine = PathGuidanceEngine(
             minGlobalSpokenGapMs = 1_800L,
             minConfirmCount = 2,
             headAlertDistanceM = 1.35f,
-            avoidOverheadWhenClear = true
+            avoidOverheadWhenClear = true,
+            clearancePlanner = clearancePlanner
         )
         activeCalibrator = depthEstimator.calibrator
 
@@ -449,6 +453,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
             val goalDelta = goal?.fixedBearingDeg?.let { targetBearing ->
                 CompassGeoMath.normalizeAngleDelta(targetBearing, currentHeading)
             }
+            val hProfile = clearancePlanner.computeHorizontalDepthProfile(depthFrame)
             val guidance: GuidanceInstruction = pathGuidanceEngine.evaluate(
                 zoneDistancesM = aggregation.zoneDistancesM,
                 hazards = aggregation.hazards,
@@ -457,7 +462,9 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 goalDistanceM = goal?.remainingDistanceM,
                 bypassStationaryGate = bypassStationaryGate,
                 timestampMs = nowMs,
-                detectedObstacles = detections
+                detectedObstacles = detections,
+                horizontalDepthProfile = hProfile,
+                activeGoalLabel = goal?.label
             )
             if (guidance.shouldSpeak) {
                 _spokenGuidance.tryEmit(guidance.spokenText)

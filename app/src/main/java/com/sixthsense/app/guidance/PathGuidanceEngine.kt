@@ -4,7 +4,6 @@ import com.sixthsense.app.core.model.HazardEvent
 import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
-import com.sixthsense.app.perception.BoundingBox
 import com.sixthsense.app.perception.DetectedObstacle
 import kotlin.math.abs
 
@@ -49,7 +48,8 @@ class PathGuidanceEngine(
     private val minGlobalSpokenGapMs: Long = 0L,
     private val minConfirmCount: Int = 1,
     private val headAlertDistanceM: Float = 2.2f,
-    private val avoidOverheadWhenClear: Boolean = true
+    private val avoidOverheadWhenClear: Boolean = true,
+    private val clearancePlanner: LateralClearancePlanner = LateralClearancePlanner()
 ) {
     private var lastAction: SteeringAction? = null
     private var pendingAction: SteeringAction? = null
@@ -64,7 +64,9 @@ class PathGuidanceEngine(
         goalDistanceM: Float? = null,
         bypassStationaryGate: Boolean = false,
         timestampMs: Long,
-        detectedObstacles: List<DetectedObstacle> = emptyList()
+        detectedObstacles: List<DetectedObstacle> = emptyList(),
+        horizontalDepthProfile: FloatArray? = null,
+        activeGoalLabel: String? = null
     ): GuidanceInstruction {
         val left = finiteOrClear(zoneDistancesM[SpatialZone.LEFT])
         val center = finiteOrClear(zoneDistancesM[SpatialZone.CENTER])
@@ -77,33 +79,45 @@ class PathGuidanceEngine(
         val leftObj = bestObjectForZone(detectedObstacles, SpatialZone.LEFT)
         val rightObj = bestObjectForZone(detectedObstacles, SpatialZone.RIGHT)
         val headObj = bestObjectForZone(detectedObstacles, SpatialZone.UPPER_HEAD)
+        val dropHazard = hazards.firstOrNull { it.type == HazardType.DROP_OFF }
+        val goalName = activeGoalLabel?.takeIf { it.isNotBlank() } ?: "goal"
 
         val (action, text, urgency) = when {
             goalDistanceM != null && goalDistanceM.isFinite() && goalDistanceM <= arrivalRadiusM -> {
-                Triple(SteeringAction.ARRIVED_GOAL, "Arrived at your destination.", 3)
+                Triple(SteeringAction.ARRIVED_GOAL, "Arrived at $goalName, within ${arrivalRadiusM.toInt()} meters.", 3)
             }
 
             hasDropOff -> {
-                Triple(SteeringAction.STOP_DROP_OFF, "Stop. Drop-off ahead.", 3)
+                val distStr = clearancePlanner.formatDistance(dropHazard?.distanceM ?: 1.2f)
+                Triple(
+                    SteeringAction.STOP_DROP_OFF,
+                    "Stop. Drop-off at 12 o'clock, $distStr ahead. Check your footing before stepping.",
+                    3
+                )
             }
 
             headHazard != null -> {
                 val objName = headObj?.label?.replaceFirstChar { it.uppercase() } ?: "Low obstacle"
+                val distStr = clearancePlanner.formatDistance(headHazard.distanceM)
+                val clock = clearancePlanner.clockPositionFor(headObj?.boundingBox?.clamped()?.centerX ?: 0.5f)
                 val canSidestep = avoidOverheadWhenClear && (left >= sideOpenThresholdM || right >= sideOpenThresholdM)
                 if (canSidestep) {
                     val chooseRight = chooseRightSide(left, right, goalBearingDeltaDeg)
-                    val side = if (chooseRight) "right" else "left"
+                    val side = if (chooseRight) ClearanceSide.RIGHT else ClearanceSide.LEFT
+                    val sideWord = if (chooseRight) "right" else "left"
+                    val clearDist = if (chooseRight) right else left
                     val action = if (chooseRight) SteeringAction.STEP_RIGHT else SteeringAction.STEP_LEFT
-                    val stepHint = estimateSteps(headObj?.boundingBox, headHazard.distanceM)
+                    val plan = clearancePlanner.computeShiftForBox(headObj?.boundingBox, headHazard.distanceM, side, clearDist)
+                    val clearTail = formatClearanceTail(clearDist)
                     Triple(
                         action,
-                        String.format("%s ahead. Move %s %s for a clear path.", objName, stepHint, side),
+                        "$objName at $clock o'clock, $distStr. Move ${plan.stepLabel} $sideWord, about ${formatMetersShort(plan.shiftMeters)}, $clearTail then continue straight.",
                         2
                     )
                 } else {
                     Triple(
                         SteeringAction.DUCK_OVERHEAD,
-                        String.format("Watch your head. %s at %.1f meters.", objName, headHazard.distanceM),
+                        "Watch your head. $objName at $clock o'clock, $distStr. Both sides tight.",
                         3
                     )
                 }
@@ -114,64 +128,91 @@ class PathGuidanceEngine(
             }
 
             left < blockedThresholdM && center < blockedThresholdM && right < blockedThresholdM -> {
-                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Blocked"
-                Triple(SteeringAction.STOP_BLOCKED, "Stop. $objName ahead. Turn left or right.", 3)
+                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Path"
+                val distStr = clearancePlanner.formatDistance(minOf(left, center, right))
+                Triple(
+                    SteeringAction.STOP_BLOCKED,
+                    "Stop. $objName blocked across all lanes within $distStr. Turn slowly left or right to find an opening.",
+                    3
+                )
             }
 
             center < centerAvoidThresholdM -> {
-                val chooseRight = chooseRightSide(left, right, goalBearingDeltaDeg)
-                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
-                val stepHint = estimateSteps(centerObj?.boundingBox, center)
-                if (chooseRight) {
-                    Triple(
-                        SteeringAction.STEP_RIGHT,
-                        String.format("%s ahead at %.1f meters. Move %s right.", objName, center, stepHint),
-                        2
-                    )
-                } else {
-                    Triple(
-                        SteeringAction.STEP_LEFT,
-                        String.format("%s ahead at %.1f meters. Move %s left.", objName, center, stepHint),
-                        2
-                    )
+                val profilePlan = horizontalDepthProfile?.let {
+                    clearancePlanner.planBestOpening(it, center, goalBearingDeltaDeg)
                 }
+                val chooseRight = when {
+                    profilePlan != null && profilePlan.side != ClearanceSide.CENTER -> profilePlan.side == ClearanceSide.RIGHT
+                    else -> chooseRightSide(left, right, goalBearingDeltaDeg)
+                }
+                val side = if (chooseRight) ClearanceSide.RIGHT else ClearanceSide.LEFT
+                val sideWord = if (chooseRight) "right" else "left"
+                val clearDist = maxOf(if (chooseRight) right else left, profilePlan?.targetClearanceMeters ?: 0f)
+                val boxPlan = clearancePlanner.computeShiftForBox(centerObj?.boundingBox, center, side, clearDist)
+                val effectiveShiftM = if (centerObj == null && profilePlan != null && profilePlan.side == side) {
+                    profilePlan.shiftMeters
+                } else {
+                    boxPlan.shiftMeters
+                }
+                val effectiveStepLabel = if (centerObj == null && profilePlan != null && profilePlan.side == side) {
+                    profilePlan.stepLabel
+                } else {
+                    boxPlan.stepLabel
+                }
+                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
+                val distStr = clearancePlanner.formatDistance(center)
+                val clearTail = formatClearanceTail(clearDist)
+                val followUp = formatGoalFollowUp(goalBearingDeltaDeg, goalDistanceM, goalName)
+                val action = if (chooseRight) SteeringAction.STEP_RIGHT else SteeringAction.STEP_LEFT
+                Triple(
+                    action,
+                    "$objName at ${boxPlan.clockPosition} o'clock, $distStr. Move $effectiveStepLabel $sideWord, about ${formatMetersShort(effectiveShiftM)}, $clearTail $followUp",
+                    2
+                )
             }
 
             left < sideCloseThresholdM && right >= sideOpenThresholdM -> {
                 val objName = leftObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
-                val stepHint = estimateSteps(leftObj?.boundingBox, left)
+                val distStr = clearancePlanner.formatDistance(left)
+                val plan = clearancePlanner.computeShiftForBox(leftObj?.boundingBox, left, ClearanceSide.RIGHT, right)
+                val clock = clearancePlanner.clockPositionFor(leftObj?.boundingBox?.clamped()?.centerX ?: 0.25f)
                 Triple(
                     SteeringAction.STEP_RIGHT,
-                    String.format("%s on left at %.1f meters. Move %s right.", objName, left, stepHint),
+                    "$objName at $clock o'clock, $distStr. Shift ${plan.stepLabel} right, about ${formatMetersShort(plan.shiftMeters)}, ${formatClearanceTail(right)} then keep straight.",
                     2
                 )
             }
 
             right < sideCloseThresholdM && left >= sideOpenThresholdM -> {
                 val objName = rightObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
-                val stepHint = estimateSteps(rightObj?.boundingBox, right)
+                val distStr = clearancePlanner.formatDistance(right)
+                val plan = clearancePlanner.computeShiftForBox(rightObj?.boundingBox, right, ClearanceSide.LEFT, left)
+                val clock = clearancePlanner.clockPositionFor(rightObj?.boundingBox?.clamped()?.centerX ?: 0.75f)
                 Triple(
                     SteeringAction.STEP_LEFT,
-                    String.format("%s on right at %.1f meters. Move %s left.", objName, right, stepHint),
+                    "$objName at $clock o'clock, $distStr. Shift ${plan.stepLabel} left, about ${formatMetersShort(plan.shiftMeters)}, ${formatClearanceTail(left)} then keep straight.",
                     2
                 )
             }
 
             goalBearingDeltaDeg != null && goalBearingDeltaDeg.isFinite() && abs(goalBearingDeltaDeg) > goalTurnThresholdDeg -> {
-                val distSuffix = if (goalDistanceM != null && goalDistanceM.isFinite()) {
-                    ", ${goalDistanceM.toInt()} meters"
+                val deg = abs(goalBearingDeltaDeg).toInt()
+                val distPart = if (goalDistanceM != null && goalDistanceM.isFinite()) {
+                    ", ${goalDistanceM.toInt()} meters away"
                 } else {
                     ""
                 }
+                val clearStr = clearancePlanner.formatDistance(center)
                 if (goalBearingDeltaDeg > 0f) {
-                    Triple(SteeringAction.TURN_RIGHT_GOAL, "Turn right slightly toward goal$distSuffix.", 1)
+                    Triple(SteeringAction.TURN_RIGHT_GOAL, "Path clear for $clearStr. Turn $deg degrees right toward $goalName$distPart.", 1)
                 } else {
-                    Triple(SteeringAction.TURN_LEFT_GOAL, "Turn left slightly toward goal$distSuffix.", 1)
+                    Triple(SteeringAction.TURN_LEFT_GOAL, "Path clear for $clearStr. Turn $deg degrees left toward $goalName$distPart.", 1)
                 }
             }
 
             else -> {
-                Triple(SteeringAction.CONTINUE_STRAIGHT, "Path clear. Keep straight.", 1)
+                val clearStr = clearancePlanner.formatDistance(center.coerceAtMost(6.0f))
+                Triple(SteeringAction.CONTINUE_STRAIGHT, "Path clear ahead for $clearStr. Keep straight.", 1)
             }
         }
 
@@ -248,12 +289,23 @@ class PathGuidanceEngine(
             .filter { it.zone == zone && !it.label.startsWith("object_") }
             .maxByOrNull { it.confidence }
 
-    private fun estimateSteps(box: BoundingBox?, distanceM: Float): String {
-        val width = box?.clamped()?.width ?: 0.3f
-        return when {
-            width >= 0.45f || distanceM < 1.0f -> "2 steps"
-            width >= 0.20f || distanceM < 1.8f -> "1 step"
-            else -> "half step"
+    private fun formatMetersShort(m: Float): String =
+        clearancePlanner.formatDistance(m)
+
+    private fun formatClearanceTail(clearDistM: Float): String {
+        val capped = clearDistM.coerceAtMost(6.0f)
+        return "clear for ${clearancePlanner.formatDistance(capped)},"
+    }
+
+    private fun formatGoalFollowUp(goalDeltaDeg: Float?, goalDistM: Float?, goalName: String): String {
+        if (goalDeltaDeg != null && goalDeltaDeg.isFinite() && abs(goalDeltaDeg) > goalTurnThresholdDeg) {
+            val dir = if (goalDeltaDeg > 0f) "right" else "left"
+            return "then angle ${abs(goalDeltaDeg).toInt()} degrees $dir toward $goalName."
+        }
+        return if (goalDistM != null && goalDistM.isFinite()) {
+            "then continue straight toward $goalName."
+        } else {
+            "then continue straight."
         }
     }
 

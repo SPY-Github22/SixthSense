@@ -9,7 +9,7 @@ FETCH_VLM="${FETCH_VLM:-0}"
 mkdir -p "${MODELS_DIR}/asr"
 
 DEPTH_URL="${DEPTH_URL:-https://huggingface.co/foodforever/midas_v21_small.tflite/resolve/main/midas_v21_small.tflite}"
-OBSTACLE_URL="${OBSTACLE_URL:-https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite}"
+OBSTACLE_URL="${OBSTACLE_URL:-https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip}"
 VLM_URL="${VLM_URL:-https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm}"
 
 download_if_missing() {
@@ -31,8 +31,22 @@ download_if_missing() {
 }
 
 echo "=== SixthSense Model Provisioning ==="
-echo "1. Layer 1 INT8 Obstacle Detector (EfficientDet-Lite0, 4.4 MB):"
-download_if_missing "obstacle_int8.tflite" "${MODELS_DIR}/obstacle_int8.tflite" "${OBSTACLE_URL}"
+echo "1. Layer 1 INT8 Obstacle Detector (SSD-MobileNet v1 COCO, built-in NMS, 4.0 MB):"
+if [[ -f "${MODELS_DIR}/obstacle_int8.tflite" && "${FORCE:-0}" != "1" ]]; then
+  echo "OK: obstacle_int8.tflite already present at ${MODELS_DIR}/obstacle_int8.tflite ($(du -h "${MODELS_DIR}/obstacle_int8.tflite" | cut -f1))"
+else
+  ZIP_TMP="${MODELS_DIR}/ssd_mobilenet.zip.tmp"
+  echo "Downloading SSD-MobileNet v1 INT8 zip -> ${ZIP_TMP}..."
+  if curl -fL --retry 3 --connect-timeout 15 -o "${ZIP_TMP}" "${OBSTACLE_URL}"; then
+    unzip -p "${ZIP_TMP}" detect.tflite > "${MODELS_DIR}/obstacle_int8.tflite.tmp"
+    mv "${MODELS_DIR}/obstacle_int8.tflite.tmp" "${MODELS_DIR}/obstacle_int8.tflite"
+    rm -f "${ZIP_TMP}"
+    echo "Extracted obstacle_int8.tflite ($(du -h "${MODELS_DIR}/obstacle_int8.tflite" | cut -f1))"
+  else
+    rm -f "${ZIP_TMP}"
+    echo "WARN: Could not fetch obstacle detector from ${OBSTACLE_URL}"
+  fi
+fi
 
 echo ""
 echo "2. Layer 1 Monocular Depth (MiDaS v2.1 Small 256x256 NHWC, 63.3 MB):"
