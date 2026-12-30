@@ -43,9 +43,14 @@ class PathGuidanceEngine(
     private val criticalRepeatMs: Long = 5_000L,
     private val obstacleRepeatMs: Long = 3_500L,
     private val goalTurnRepeatMs: Long = 5_000L,
-    private val clearReassuranceMs: Long = 8_000L
+    private val clearReassuranceMs: Long = 15_000L,
+    private val minGlobalSpokenGapMs: Long = 0L,
+    private val minConfirmCount: Int = 1,
+    private val headAlertDistanceM: Float = 2.2f
 ) {
     private var lastAction: SteeringAction? = null
+    private var pendingAction: SteeringAction? = null
+    private var pendingCount: Int = 0
     private var lastSpokenTimeMs: Long = Long.MIN_VALUE
 
     fun evaluate(
@@ -62,7 +67,7 @@ class PathGuidanceEngine(
         val right = finiteOrClear(zoneDistancesM[SpatialZone.RIGHT])
 
         val hasDropOff = hazards.any { it.type == HazardType.DROP_OFF }
-        val headHazard = hazards.firstOrNull { it.type == HazardType.HEAD_HEIGHT && it.distanceM <= 2.2f }
+        val headHazard = hazards.firstOrNull { it.type == HazardType.HEAD_HEIGHT && it.distanceM <= headAlertDistanceM }
 
         val (action, text, urgency) = when {
             goalDistanceM != null && goalDistanceM.isFinite() && goalDistanceM <= arrivalRadiusM -> {
@@ -132,7 +137,16 @@ class PathGuidanceEngine(
             }
         }
 
-        val shouldSpeak = shouldEmitSpeech(action, urgency, timestampMs)
+        if (action == pendingAction) {
+            pendingCount++
+        } else {
+            pendingAction = action
+            pendingCount = 1
+        }
+        val requiredConfirm = if (action == SteeringAction.STOP_DROP_OFF) maxOf(minConfirmCount, 2) else minConfirmCount
+        val confirmed = if (lastAction == null) true else pendingCount >= requiredConfirm
+
+        val shouldSpeak = confirmed && shouldEmitSpeech(action, urgency, timestampMs)
         if (shouldSpeak) {
             lastAction = action
             lastSpokenTimeMs = timestampMs
@@ -150,6 +164,8 @@ class PathGuidanceEngine(
 
     fun reset() {
         lastAction = null
+        pendingAction = null
+        pendingCount = 0
         lastSpokenTimeMs = Long.MIN_VALUE
     }
 
@@ -167,7 +183,8 @@ class PathGuidanceEngine(
         val elapsed = timestampMs - lastSpokenTimeMs
 
         if (action != lastAction) {
-            // Immediate announcement when state changes to a meaningful instruction (allow tiny debounce for non-critical flips)
+            // Immediate announcement when state changes to a meaningful instruction, respecting global anti-chatter gap
+            if (elapsed < minGlobalSpokenGapMs && action != SteeringAction.STOP_DROP_OFF) return false
             return urgency >= 2 || elapsed >= 800L
         }
 

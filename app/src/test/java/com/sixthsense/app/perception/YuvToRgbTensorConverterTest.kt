@@ -121,4 +121,27 @@ class YuvToRgbTensorConverterTest {
         val avgMs = (System.nanoTime() - startNs) / 1_000_000.0 / iterations
         assertTrue("Average preprocess+aggregate time ${avgMs}ms exceeded 10ms budget", avgMs < 10.0)
     }
+
+    @Test
+    fun rotation90MapsTopEdgeCorrectlyForPortraitCameraX() {
+        val srcW = 4
+        val srcH = 4
+        // Put bright white on the RIGHT column (sx=3), black elsewhere.
+        // After 90 deg clockwise rotation (portrait CameraX), RIGHT column maps to BOTTOM row (dy=3)!
+        val yPlane = ByteArray(srcW * srcH) { idx -> if (idx % srcW == 3) 255.toByte() else 0 }
+        val uPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+        val vPlane = ByteArray((srcW / 2) * (srcH / 2)) { 128.toByte() }
+
+        val converter = YuvToRgbTensorConverter(4, 4)
+        val out = FloatArray(converter.expectedBufferSize)
+        converter.convertToFloatRgb(
+            yPlane, uPlane, vPlane, srcW, srcH, srcW, srcW / 2, 1,
+            outBuffer = out, normalize = false, rotationDegrees = 90
+        )
+
+        val topLeftR = out[0]
+        val bottomLeftR = out[(3 * 4 + 0) * 3]
+        assertTrue("Top row should stay dark after 90° rotation, got $topLeftR", topLeftR < 10f)
+        assertTrue("Bottom row should receive right-edge bright column after 90° rotation, got $bottomLeftR", bottomLeftR > 240f)
+    }
 }

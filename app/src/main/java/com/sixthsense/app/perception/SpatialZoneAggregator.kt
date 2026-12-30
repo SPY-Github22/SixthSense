@@ -43,11 +43,11 @@ class SpatialZoneAggregator(
         val thirdW1 = w / 3
         val thirdW2 = (2 * w) / 3
 
-        val upperRaw = samplePercentile(meters, w, midStartX, 0, midEndX, topEndY, 0.05f)
-        val leftRaw = samplePercentile(meters, w, 0, topEndY, thirdW1, bottomStartY, 0.05f)
-        val centerRaw = samplePercentile(meters, w, thirdW1, topEndY, thirdW2, bottomStartY, 0.05f)
-        val rightRaw = samplePercentile(meters, w, thirdW2, topEndY, w, bottomStartY, 0.05f)
-        val lowerObstacleRaw = samplePercentile(meters, w, midStartX, bottomStartY, midEndX, h, 0.05f)
+        val upperRaw = samplePercentile(meters, w, midStartX, 0, midEndX, topEndY, 0.15f)
+        val leftRaw = samplePercentile(meters, w, 0, topEndY, thirdW1, bottomStartY, 0.10f)
+        val centerRaw = samplePercentile(meters, w, thirdW1, topEndY, thirdW2, bottomStartY, 0.10f)
+        val rightRaw = samplePercentile(meters, w, thirdW2, topEndY, w, bottomStartY, 0.10f)
+        val lowerObstacleRaw = samplePercentile(meters, w, midStartX, bottomStartY, midEndX, h, 0.10f)
         val lowerGroundDropRaw = sampleDropOffExcess(meters, w, h, midStartX, bottomStartY, midEndX, h, imuState.pitchDeg)
 
         val upperMed = pushAndMedian(SpatialZone.UPPER_HEAD, upperRaw)
@@ -239,6 +239,6 @@ class SpatialZoneAggregator(
         const val DEFAULT_HALF_VERTICAL_FOV_DEG: Float = 28f
         private const val MIN_DEPRESSION_ANGLE_DEG: Float = 5f
         private const val MIN_PITCH_FOR_GROUND_CHECK_DEG: Float = 5f
-        private const val MAX_PITCH_FOR_GROUND_CHECK_DEG: Float = 55f
+        private const val MAX_PITCH_FOR_GROUND_CHECK_DEG: Float = 42f
     }
 }

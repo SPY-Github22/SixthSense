@@ -133,7 +133,8 @@ class YuvToRgbTensorConverter(
 
     /**
      * Converts YUV_420_888 planes into an RGB FloatArray scaled to [0f, 1f] (if [normalize] = true)
-     * or [0f, 255f] (if [normalize] = false). Uses nearest-neighbor resampling for low latency.
+     * or [0f, 255f] (if [normalize] = false), applying CameraX [rotationDegrees] (0, 90, 180, 270)
+     * so portrait holds map ceiling=top, floor=bottom, left=left, right=right.
      */
     fun convertToFloatRgb(
         yPlane: ByteArray,
@@ -145,7 +146,8 @@ class YuvToRgbTensorConverter(
         uvRowStride: Int,
         uvPixelStride: Int,
         outBuffer: FloatArray,
-        normalize: Boolean = true
+        normalize: Boolean = true,
+        rotationDegrees: Int = 0
     ) {
         require(outBuffer.size == expectedBufferSize) {
             "Output buffer size ${outBuffer.size} != expected $expectedBufferSize"
@@ -154,17 +156,34 @@ class YuvToRgbTensorConverter(
         val yMax = yPlane.size - 1
         val uMax = uPlane.size - 1
         val vMax = vPlane.size - 1
+        val rot = ((rotationDegrees % 360) + 360) % 360
 
         var outIdx = 0
         for (dy in 0 until targetHeight) {
-            val sy = (dy * srcHeight) / targetHeight
-            val yRowOffset = sy * yRowStride
-            val uvRowOffset = (sy shr 1) * uvRowStride
-
             for (dx in 0 until targetWidth) {
-                val sx = (dx * srcWidth) / targetWidth
-                val yIdx = (yRowOffset + sx).coerceIn(0, yMax)
-                val uvIdx = uvRowOffset + (sx shr 1) * uvPixelStride
+                // Map upright destination (dx, dy) back into raw sensor buffer coordinates (sx, sy)
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> {
+                        sx = (dy * srcWidth) / targetHeight
+                        sy = ((targetWidth - 1 - dx) * srcHeight) / targetWidth
+                    }
+                    180 -> {
+                        sx = ((targetWidth - 1 - dx) * srcWidth) / targetWidth
+                        sy = ((targetHeight - 1 - dy) * srcHeight) / targetHeight
+                    }
+                    270 -> {
+                        sx = ((targetHeight - 1 - dy) * srcWidth) / targetHeight
+                        sy = (dx * srcHeight) / targetWidth
+                    }
+                    else -> {
+                        sx = (dx * srcWidth) / targetWidth
+                        sy = (dy * srcHeight) / targetHeight
+                    }
+                }
+                val yIdx = (sy * yRowStride + sx).coerceIn(0, yMax)
+                val uvIdx = (sy shr 1) * uvRowStride + (sx shr 1) * uvPixelStride
 
                 val y = yPlane[yIdx].toInt() and 0xFF
                 val u = (uPlane[uvIdx.coerceIn(0, uMax)].toInt() and 0xFF) - 128

@@ -148,9 +148,13 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         hapticController = HapticController(vibrator, hapticVocabulary)
         imuFusionEngine = ImuFusionEngine(this)
         headingTracker = HeadingTracker(this)
-        pathGuidanceEngine = PathGuidanceEngine()
         proximityRouter = ProximityAudioRouter.create(this)
-        zoneAggregator = SpatialZoneAggregator()
+        zoneAggregator = SpatialZoneAggregator(dropOffDeltaMeters = 0.65f)
+        pathGuidanceEngine = PathGuidanceEngine(
+            minGlobalSpokenGapMs = 1_800L,
+            minConfirmCount = 2,
+            headAlertDistanceM = 1.65f
+        )
         activeCalibrator = depthEstimator.calibrator
 
         cameraPipeline = CameraPipelineManager(
@@ -318,6 +322,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 rgbBuffer = localRgb
             }
 
+            val rotDeg = imageProxy.imageInfo.rotationDegrees
             converter.convertToFloatRgb(
                 yPlane = yPlaneBuf,
                 uPlane = uPlaneBuf,
@@ -327,7 +332,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 yRowStride = yPlane.rowStride,
                 uvRowStride = uPlane.rowStride,
                 uvPixelStride = uPlane.pixelStride,
-                outBuffer = localRgb
+                outBuffer = localRgb,
+                rotationDegrees = rotDeg
             )
 
             val depthEstimatorLocal = depthEstimator
@@ -428,7 +434,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 val z = aggregation.zoneDistancesM
                 Log.d(
                     TAG,
-                    "L1 fps=${String.format("%.1f", fps)} ms=${String.format("%.0f", latencyMs)} hdg=${currentHeading.toInt()} " +
+                    "L1 rot=$rotDeg fps=${String.format("%.1f", fps)} ms=${String.format("%.0f", latencyMs)} hdg=${currentHeading.toInt()} " +
                         "stat=${imuState.isStationary} bypass=$bypassStationaryGate " +
                         "depth=${if (depthEstimator.isRealModel) "REAL" else "FAKE"} " +
                         "L=${fmtDist(z[SpatialZone.LEFT])} C=${fmtDist(z[SpatialZone.CENTER])} R=${fmtDist(z[SpatialZone.RIGHT])} " +
