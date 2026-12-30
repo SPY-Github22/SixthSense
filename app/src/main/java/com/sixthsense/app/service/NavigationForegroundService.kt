@@ -128,6 +128,12 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     @Volatile
     private var rgbBuffer: FloatArray = FloatArray(yuvConverter.expectedBufferSize)
 
+    @Volatile
+    private var detConverter: YuvToRgbTensorConverter = YuvToRgbTensorConverter(obstacleDetector.inputSpec)
+
+    @Volatile
+    private var detByteBuffer: ByteArray = ByteArray(detConverter.expectedBufferSize)
+
     private var yPlaneBuf: ByteArray = ByteArray(0)
     private var uPlaneBuf: ByteArray = ByteArray(0)
     private var vPlaneBuf: ByteArray = ByteArray(0)
@@ -251,7 +257,11 @@ class NavigationForegroundService : Service(), LifecycleOwner {
 
             // Load Obstacle model off the main thread
             val loadedObstacle = initObstacleDetectorSafely(obstacleModelFile)
+            val newDetConverter = YuvToRgbTensorConverter(loadedObstacle.inputSpec)
+            val newDetBuf = ByteArray(newDetConverter.expectedBufferSize)
             val previousObstacle = obstacleDetector
+            detConverter = newDetConverter
+            detByteBuffer = newDetBuf
             obstacleDetector = loadedObstacle
             if (previousObstacle !== loadedObstacle) {
                 try {
@@ -396,6 +406,36 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 }
             }
 
+            // Run SSD-MobileNet object detection (rotated upright) to name exact obstacles in front
+            val detections = if (obstacleDetector.isRealModel) {
+                try {
+                    val dConv = detConverter
+                    var dBuf = detByteBuffer
+                    if (dBuf.size != dConv.expectedBufferSize) {
+                        dBuf = ByteArray(dConv.expectedBufferSize)
+                        detByteBuffer = dBuf
+                    }
+                    dConv.convertToByteRgb(
+                        yPlane = yPlaneBuf,
+                        uPlane = uPlaneBuf,
+                        vPlane = vPlaneBuf,
+                        srcWidth = imageProxy.width,
+                        srcHeight = imageProxy.height,
+                        yRowStride = yPlane.rowStride,
+                        uvRowStride = uPlane.rowStride,
+                        uvPixelStride = uPlane.pixelStride,
+                        outBuffer = dBuf,
+                        rotationDegrees = rotDeg
+                    )
+                    obstacleDetector.detectUint8(dBuf)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Obstacle detect frame error: ${t.message}")
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+
             val aggregation = zoneAggregator.process(depthFrame, imuState)
             val outcome = hapticController.dispatchHighestPriorityWithOutcome(
                 events = aggregation.hazards,
@@ -415,7 +455,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 goalBearingDeltaDeg = goalDelta,
                 goalDistanceM = goal?.remainingDistanceM,
                 bypassStationaryGate = bypassStationaryGate,
-                timestampMs = nowMs
+                timestampMs = nowMs,
+                detectedObstacles = detections
             )
             if (guidance.shouldSpeak) {
                 _spokenGuidance.tryEmit(guidance.spokenText)
@@ -439,7 +480,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                         "depth=${if (depthEstimator.isRealModel) "REAL" else "FAKE"} " +
                         "L=${fmtDist(z[SpatialZone.LEFT])} C=${fmtDist(z[SpatialZone.CENTER])} R=${fmtDist(z[SpatialZone.RIGHT])} " +
                         "U=${fmtDist(z[SpatialZone.UPPER_HEAD])} D=${fmtDist(z[SpatialZone.LOWER_GROUND])} " +
-                        "steer=${guidance.action} reason=${outcome.reason}"
+                        "obj=${detections.firstOrNull()?.let { "${it.label}@${it.zone}" } ?: "none"} " +
+                        "steer=${guidance.action} text='${guidance.spokenText}' reason=${outcome.reason}"
                 )
             }
 
@@ -495,6 +537,7 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private fun initObstacleDetectorSafely(modelFile: File): ObstacleDetector {
         val real = LiteRtObstacleDetector(
             modelFile = modelFile,
+            preferCpu = true,
             logger = { Log.i(TAG, it) }
         )
         return try {

@@ -57,9 +57,10 @@ interface ObstacleDetector : Closeable {
  */
 class LiteRtObstacleDetector(
     private val modelFile: File,
-    override val inputSpec: ModelInputSpec = ModelInputSpec.SSD_MOBILENET_320_UINT8,
+    override val inputSpec: ModelInputSpec = ModelInputSpec.SSD_MOBILENET_300_UINT8,
     private val modelLoader: CompiledModelLoader = LiteRtCompiledModelLoader(),
     private val confidenceThreshold: Float = 0.45f,
+    private val preferCpu: Boolean = false,
     private val logger: (String) -> Unit = {}
 ) : ObstacleDetector {
 
@@ -79,12 +80,17 @@ class LiteRtObstacleDetector(
             throw ModelMissingException(modelFile.absolutePath)
         }
 
-        val handle = try {
-            logger("Attempting LiteRT obstacle model initialization with GPU accelerator")
-            modelLoader.load(modelFile.absolutePath, Accelerator.GPU)
-        } catch (gpuError: Throwable) {
-            logger("GPU obstacle delegate unavailable (${gpuError.message}); falling back to CPU")
+        val handle = if (preferCpu) {
+            logger("Initializing LiteRT obstacle model on CPU/YNNPACK")
             modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
+        } else {
+            try {
+                logger("Attempting LiteRT obstacle model initialization with GPU accelerator")
+                modelLoader.load(modelFile.absolutePath, Accelerator.GPU)
+            } catch (gpuError: Throwable) {
+                logger("GPU obstacle delegate unavailable (${gpuError.message}); falling back to CPU")
+                modelLoader.load(modelFile.absolutePath, Accelerator.CPU)
+            }
         }
         modelHandle = handle
         logger("ObstacleDetector ready on ${handle.accelerator} (${inputSpec.width}x${inputSpec.height})")
@@ -98,8 +104,19 @@ class LiteRtObstacleDetector(
 
     override fun detectUint8(rgbInput: ByteArray): List<DetectedObstacle> {
         val handle = checkNotNull(modelHandle) { "ObstacleDetector must be initialized before detectUint8()" }
-        val output = handle.runUint8(rgbInput)
-        return parseCompactOutput(output)
+        val outputs = handle.runUint8MultiOutput(rgbInput)
+        // Post-processed SSD-MobileNet v1 outputs: [0]=boxes(40), [1]=classes(10), [2]=scores(10), [3]=count(1)
+        if (outputs.size >= 4 && outputs[0].size >= 4 && outputs[1].isNotEmpty() && outputs[2].isNotEmpty()) {
+            val count = outputs[3].firstOrNull()?.toInt()?.coerceIn(0, outputs[2].size) ?: outputs[2].size
+            return parseSsdDetections(
+                boxes = outputs[0],
+                classes = outputs[1],
+                scores = outputs[2],
+                count = count,
+                confidenceThreshold = confidenceThreshold
+            )
+        }
+        return parseCompactOutput(outputs.firstOrNull() ?: return emptyList())
     }
 
     private fun parseCompactOutput(scores: FloatArray): List<DetectedObstacle> {
@@ -131,21 +148,14 @@ class LiteRtObstacleDetector(
     }
 
     companion object {
-        /** Subset of COCO pedestrian-critical labels for SSD-MobileNet / EfficientDet-Lite0. */
+        /** Full pedestrian-relevant COCO label map (0-indexed matching detect.tflite output class IDs). */
         val COCO_LABELS: Map<Int, String> = mapOf(
-            0 to "person",
-            1 to "bicycle",
-            2 to "car",
-            3 to "motorcycle",
-            5 to "bus",
-            7 to "truck",
-            9 to "traffic light",
-            10 to "fire hydrant",
-            11 to "stop sign",
-            13 to "bench",
-            16 to "dog",
-            19 to "cow",
-            56 to "chair"
+            0 to "person", 1 to "bicycle", 2 to "car", 3 to "motorcycle", 5 to "bus",
+            6 to "train", 7 to "truck", 9 to "traffic light", 10 to "fire hydrant", 12 to "stop sign",
+            13 to "parking meter", 14 to "bench", 16 to "cat", 17 to "dog", 20 to "cow",
+            26 to "backpack", 27 to "umbrella", 30 to "handbag", 32 to "suitcase", 43 to "bottle",
+            61 to "chair", 62 to "couch", 63 to "potted plant", 64 to "bed", 66 to "dining table",
+            69 to "toilet", 71 to "tv", 72 to "laptop", 76 to "cell phone", 84 to "book"
         )
 
         val HIGH_PRIORITY_CLASSES: Set<String> = setOf(

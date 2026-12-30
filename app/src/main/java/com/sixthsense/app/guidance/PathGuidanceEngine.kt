@@ -4,6 +4,8 @@ import com.sixthsense.app.core.model.HazardEvent
 import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
+import com.sixthsense.app.perception.BoundingBox
+import com.sixthsense.app.perception.DetectedObstacle
 import kotlin.math.abs
 
 enum class SteeringAction {
@@ -60,7 +62,8 @@ class PathGuidanceEngine(
         goalBearingDeltaDeg: Float? = null,
         goalDistanceM: Float? = null,
         bypassStationaryGate: Boolean = false,
-        timestampMs: Long
+        timestampMs: Long,
+        detectedObstacles: List<DetectedObstacle> = emptyList()
     ): GuidanceInstruction {
         val left = finiteOrClear(zoneDistancesM[SpatialZone.LEFT])
         val center = finiteOrClear(zoneDistancesM[SpatialZone.CENTER])
@@ -68,6 +71,11 @@ class PathGuidanceEngine(
 
         val hasDropOff = hazards.any { it.type == HazardType.DROP_OFF }
         val headHazard = hazards.firstOrNull { it.type == HazardType.HEAD_HEIGHT && it.distanceM <= headAlertDistanceM }
+
+        val centerObj = bestObjectForZone(detectedObstacles, SpatialZone.CENTER)
+        val leftObj = bestObjectForZone(detectedObstacles, SpatialZone.LEFT)
+        val rightObj = bestObjectForZone(detectedObstacles, SpatialZone.RIGHT)
+        val headObj = bestObjectForZone(detectedObstacles, SpatialZone.UPPER_HEAD)
 
         val (action, text, urgency) = when {
             goalDistanceM != null && goalDistanceM.isFinite() && goalDistanceM <= arrivalRadiusM -> {
@@ -79,9 +87,10 @@ class PathGuidanceEngine(
             }
 
             headHazard != null -> {
+                val objName = headObj?.label?.replaceFirstChar { it.uppercase() } ?: "Low obstacle"
                 Triple(
                     SteeringAction.DUCK_OVERHEAD,
-                    String.format("Duck. Low obstacle at %.1f meters.", headHazard.distanceM),
+                    String.format("Duck. %s at %.1f meters.", objName, headHazard.distanceM),
                     3
                 )
             }
@@ -91,32 +100,47 @@ class PathGuidanceEngine(
             }
 
             left < blockedThresholdM && center < blockedThresholdM && right < blockedThresholdM -> {
-                Triple(SteeringAction.STOP_BLOCKED, "Stop. Blocked ahead. Turn left or right.", 3)
+                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Blocked"
+                Triple(SteeringAction.STOP_BLOCKED, "Stop. $objName ahead. Turn left or right.", 3)
             }
 
             center < centerAvoidThresholdM -> {
                 val chooseRight = chooseRightSide(left, right, goalBearingDeltaDeg)
+                val objName = centerObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
+                val stepHint = estimateSteps(centerObj?.boundingBox, center)
                 if (chooseRight) {
                     Triple(
                         SteeringAction.STEP_RIGHT,
-                        String.format("Step right. Obstacle ahead at %.1f meters.", center),
+                        String.format("%s ahead at %.1f meters. Move %s right.", objName, center, stepHint),
                         2
                     )
                 } else {
                     Triple(
                         SteeringAction.STEP_LEFT,
-                        String.format("Step left. Obstacle ahead at %.1f meters.", center),
+                        String.format("%s ahead at %.1f meters. Move %s left.", objName, center, stepHint),
                         2
                     )
                 }
             }
 
             left < sideCloseThresholdM && right >= sideOpenThresholdM -> {
-                Triple(SteeringAction.STEP_RIGHT, "Stay right. Obstacle close on left.", 2)
+                val objName = leftObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
+                val stepHint = estimateSteps(leftObj?.boundingBox, left)
+                Triple(
+                    SteeringAction.STEP_RIGHT,
+                    String.format("%s on left at %.1f meters. Move %s right.", objName, left, stepHint),
+                    2
+                )
             }
 
             right < sideCloseThresholdM && left >= sideOpenThresholdM -> {
-                Triple(SteeringAction.STEP_LEFT, "Stay left. Obstacle close on right.", 2)
+                val objName = rightObj?.label?.replaceFirstChar { it.uppercase() } ?: "Obstacle"
+                val stepHint = estimateSteps(rightObj?.boundingBox, right)
+                Triple(
+                    SteeringAction.STEP_LEFT,
+                    String.format("%s on right at %.1f meters. Move %s left.", objName, right, stepHint),
+                    2
+                )
             }
 
             goalBearingDeltaDeg != null && goalBearingDeltaDeg.isFinite() && abs(goalBearingDeltaDeg) > goalTurnThresholdDeg -> {
@@ -203,6 +227,20 @@ class PathGuidanceEngine(
             SteeringAction.HOLD_STATIONARY -> Long.MAX_VALUE
         }
         return elapsed >= minRepeatMs
+    }
+
+    private fun bestObjectForZone(detections: List<DetectedObstacle>, zone: SpatialZone): DetectedObstacle? =
+        detections
+            .filter { it.zone == zone && !it.label.startsWith("object_") }
+            .maxByOrNull { it.confidence }
+
+    private fun estimateSteps(box: BoundingBox?, distanceM: Float): String {
+        val width = box?.clamped()?.width ?: 0.3f
+        return when {
+            width >= 0.45f || distanceM < 1.0f -> "2 steps"
+            width >= 0.20f || distanceM < 1.8f -> "1 step"
+            else -> "half step"
+        }
     }
 
     private fun finiteOrClear(value: Float?): Float =

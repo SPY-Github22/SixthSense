@@ -47,6 +47,13 @@ data class ModelInputSpec(
             std = floatArrayOf(58.395f, 57.12f, 57.375f)
         )
 
+        /** Standard SSD-MobileNet v1 INT8 COCO input layout with built-in NMS (300x300 RGB UINT8). */
+        val SSD_MOBILENET_300_UINT8 = ModelInputSpec(
+            width = 300,
+            height = 300,
+            isQuantizedUint8 = true
+        )
+
         /** Standard SSD-MobileNet / EfficientDet-Lite0 INT8 input layout (320x320 RGB UINT8). */
         val SSD_MOBILENET_320_UINT8 = ModelInputSpec(
             width = 320,

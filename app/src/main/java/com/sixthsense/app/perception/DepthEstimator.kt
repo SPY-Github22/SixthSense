@@ -18,6 +18,8 @@ interface CompiledModelHandle : Closeable {
     fun runFloat(input: FloatArray): FloatArray
     fun runUint8(input: ByteArray): FloatArray =
         throw UnsupportedOperationException("UINT8 inference not implemented by this handle")
+    fun runUint8MultiOutput(input: ByteArray): List<FloatArray> =
+        listOf(runUint8(input))
 }
 
 interface CompiledModelLoader {
@@ -47,6 +49,12 @@ class LiteRtCompiledModelLoader : CompiledModelLoader {
                 inputBuffers[0].writeInt8(input)
                 model.run(inputBuffers, outputBuffers)
                 return outputBuffers[0].readFloat()
+            }
+
+            override fun runUint8MultiOutput(input: ByteArray): List<FloatArray> {
+                inputBuffers[0].writeInt8(input)
+                model.run(inputBuffers, outputBuffers)
+                return outputBuffers.map { it.readFloat() }
             }
 
             override fun close() {

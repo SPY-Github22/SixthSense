@@ -169,4 +169,45 @@ class ChestHeightWalkSimulationTest {
         }
         assertEquals("60 clear frames in 3s should speak exactly ONCE", 1, spokenCount)
     }
+
+    @Test
+    fun guidanceNamesExactObstacleAndEstimatesStepsToMove() {
+        val guidance = PathGuidanceEngine()
+        val walking = ImuState(isStationary = false)
+        val chair = com.sixthsense.app.perception.DetectedObstacle(
+            zone = SpatialZone.CENTER,
+            label = "chair",
+            confidence = 0.88f,
+            classId = 61,
+            boundingBox = com.sixthsense.app.perception.BoundingBox(0.35f, 0.35f, 0.80f, 0.65f)
+        )
+        val inst = guidance.evaluate(
+            zoneDistancesM = zones(left = 1.6f, center = 1.3f, right = 3.2f),
+            hazards = emptyList(),
+            imuState = walking,
+            timestampMs = 1_000L,
+            detectedObstacles = listOf(chair)
+        )
+        assertEquals(SteeringAction.STEP_RIGHT, inst.action)
+        assertTrue("Expected exact label 'Chair' in '${inst.spokenText}'", inst.spokenText.contains("Chair"))
+        assertTrue("Expected step hint '1 step right' in '${inst.spokenText}'", inst.spokenText.contains("1 step right"))
+
+        val wideCar = com.sixthsense.app.perception.DetectedObstacle(
+            zone = SpatialZone.CENTER,
+            label = "car",
+            confidence = 0.92f,
+            classId = 2,
+            boundingBox = com.sixthsense.app.perception.BoundingBox(0.30f, 0.15f, 0.75f, 0.85f)
+        )
+        val instCar = guidance.evaluate(
+            zoneDistancesM = zones(left = 2.8f, center = 1.8f, right = 2.1f),
+            hazards = emptyList(),
+            imuState = walking,
+            timestampMs = 5_000L,
+            detectedObstacles = listOf(wideCar)
+        )
+        assertEquals(SteeringAction.STEP_LEFT, instCar.action)
+        assertTrue("Expected 'Car' in '${instCar.spokenText}'", instCar.spokenText.contains("Car"))
+        assertTrue("Expected '2 steps left' in '${instCar.spokenText}'", instCar.spokenText.contains("2 steps left"))
+    }
 }
