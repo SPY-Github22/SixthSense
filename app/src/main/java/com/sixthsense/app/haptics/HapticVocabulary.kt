@@ -186,7 +186,7 @@ class HapticVocabulary(
     }
 
     companion object {
-        private const val OBSTACLE_PULSE_DURATION_MS = 40L
+        private const val OBSTACLE_PULSE_DURATION_MS = 65L
         private const val MIN_OBSTACLE_GAP_MS = 40L
         private const val MAX_OBSTACLE_GAP_MS = 180L
     }

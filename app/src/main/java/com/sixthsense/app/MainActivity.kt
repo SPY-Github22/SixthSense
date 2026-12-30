@@ -67,6 +67,14 @@ class MainActivity : ComponentActivity() {
                         Log.d("SixthSense", "Debug Overlay toggled")
                         viewModel.toggleDebugOverlay()
                     },
+                    onToggleSpeakerAudio = {
+                        Log.d("SixthSense", "Speaker Audio toggled")
+                        viewModel.toggleSpeakerAudio()
+                    },
+                    onToggleBypassStationaryGate = {
+                        Log.d("SixthSense", "Bypass Stationary Gate toggled")
+                        viewModel.toggleBypassStationaryGate()
+                    },
                     onTriggerHapticTest = { zone, type ->
                         Log.d("SixthSense", "Haptic self-test tapped: $type $zone")
                         viewModel.triggerHapticTest(zone, type)

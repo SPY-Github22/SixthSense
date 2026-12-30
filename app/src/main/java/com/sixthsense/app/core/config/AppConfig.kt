@@ -47,7 +47,7 @@ object AppConfig {
     const val VLM_MODEL_FILENAME: String = "gemma-4-E2B-it.litertlm"
     const val VLM_INACTIVITY_TIMEOUT_MS: Long = 60_000L
     const val DEFAULT_SCENE_QUERY_PROMPT: String =
-        "Describe signs, bus numbers, or obstacles ahead concisely in 1-2 short sentences."
+        "Answer in 1 short sentence under 15 words."
 
     // Foreground Service
     const val FGS_NOTIFICATION_ID: Int = 1001

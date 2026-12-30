@@ -37,6 +37,7 @@ import com.sixthsense.app.perception.DepthCalibrator
 import com.sixthsense.app.perception.DepthEstimator
 import com.sixthsense.app.perception.FakeDepthEstimator
 import com.sixthsense.app.perception.FakeObstacleDetector
+import com.sixthsense.app.perception.FrameDownscaler
 import com.sixthsense.app.perception.FrameThrottlePolicy
 import com.sixthsense.app.perception.LiteRtDepthEstimator
 import com.sixthsense.app.perception.LiteRtObstacleDetector
@@ -68,6 +69,8 @@ data class NavigationTelemetry(
     val isAsrReady: Boolean = false,
     val hapticsSupportsPrimitives: Boolean = false,
     val calibrationScale: Float = DepthCalibrator.DEFAULT_SCALE,
+    val suppressionReason: String = "NO_HAZARD",
+    val bypassStationaryGate: Boolean = false,
     val lastError: String? = null
 )
 
@@ -115,6 +118,8 @@ class NavigationForegroundService : Service(), LifecycleOwner {
     private var vPlaneBuf: ByteArray = ByteArray(0)
     private var lastFrameTimeNs: Long = 0L
     private var lastJpegSnapshotMs: Long = 0L
+    private var lastDiagLogMs: Long = 0L
+    private var autoCalibratedMiDaS: Boolean = false
     private var usingFallbackModel: Boolean = true
     private var isStarted: Boolean = false
 
@@ -317,9 +322,62 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 fallback.estimate(localRgb, startNs)
             }
 
-            val aggregation = zoneAggregator.process(depthFrame, imuState)
-            val dispatched = hapticController.dispatchHighestPriority(aggregation.hazards, imuState)
+            // Auto-scale MiDaS v2.1 relative disparity (typically 100..1500) so the median scene maps to ~2.8m
+            // instead of collapsing every zone into the 0.20m clamp!
+            if (depthEstimatorLocal is LiteRtDepthEstimator && depthEstimatorLocal.lastRawOutput.isNotEmpty()) {
+                val raw = depthEstimatorLocal.lastRawOutput
+                val sampleStep = (raw.size / 256).coerceAtLeast(1)
+                val samples = FloatArray((raw.size + sampleStep - 1) / sampleStep)
+                var sCount = 0
+                var minRaw = Float.POSITIVE_INFINITY
+                var maxRaw = Float.NEGATIVE_INFINITY
+                var idx = 0
+                while (idx < raw.size && sCount < samples.size) {
+                    val v = raw[idx]
+                    if (v.isFinite() && v > 0f) {
+                        samples[sCount++] = v
+                        if (v < minRaw) minRaw = v
+                        if (v > maxRaw) maxRaw = v
+                    }
+                    idx += sampleStep
+                }
+                if (sCount > 0) {
+                    java.util.Arrays.sort(samples, 0, sCount)
+                    val medianRaw = samples[sCount / 2]
+                    lastLowerZoneMedianRaw = medianRaw
+                    if (!autoCalibratedMiDaS && medianRaw > 20f) {
+                        val scale = 2.8f * (medianRaw + depthEstimatorLocal.calibrator.epsilon)
+                        depthEstimatorLocal.calibrator.calibrateFromGroundPlane(
+                            lowerZoneMedianDisparity = medianRaw,
+                            pitchDeg = -24f,
+                            holdHeightMeters = 1.15f
+                        )
+                        Log.i(
+                            TAG,
+                            "Auto-calibrated MiDaS scale=${depthEstimatorLocal.calibrator.scale} " +
+                                "(fallback=$scale, raw min=$minRaw med=$medianRaw max=$maxRaw)"
+                        )
+                        autoCalibratedMiDaS = true
+                    }
+                    if (nowMs - lastDiagLogMs >= 2000L) {
+                        lastDiagLogMs = nowMs
+                        Log.d(
+                            TAG,
+                            "MiDaS raw min=${String.format("%.1f", minRaw)} med=${String.format("%.1f", medianRaw)} " +
+                                "max=${String.format("%.1f", maxRaw)} scale=${String.format("%.1f", depthEstimatorLocal.calibrator.scale)} " +
+                                "stat=${imuState.isStationary} pitch=${String.format("%.1f", imuState.pitchDeg)}"
+                        )
+                    }
+                }
+            }
 
+            val aggregation = zoneAggregator.process(depthFrame, imuState)
+            val outcome = hapticController.dispatchHighestPriorityWithOutcome(
+                events = aggregation.hazards,
+                imuState = imuState,
+                bypassStationaryGate = bypassStationaryGate
+            )
+            val dispatched = outcome.dispatched
             val endNs = System.nanoTime()
             val latencyMs = (endNs - startNs) / 1_000_000f
             val fps = if (lastFrameTimeNs > 0L && endNs > lastFrameTimeNs) {
@@ -328,6 +386,19 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 0f
             }
             lastFrameTimeNs = endNs
+
+            if (nowMs - lastDiagLogMs >= 1000L) {
+                lastDiagLogMs = nowMs
+                val z = aggregation.zoneDistancesM
+                Log.d(
+                    TAG,
+                    "L1 fps=${String.format("%.1f", fps)} stat=${imuState.isStationary} bypass=$bypassStationaryGate " +
+                        "depth=${if (depthEstimator.isRealModel) "REAL" else "FAKE"} " +
+                        "L=${fmtDist(z[SpatialZone.LEFT])} C=${fmtDist(z[SpatialZone.CENTER])} R=${fmtDist(z[SpatialZone.RIGHT])} " +
+                        "U=${fmtDist(z[SpatialZone.UPPER_HEAD])} D=${fmtDist(z[SpatialZone.LOWER_GROUND])} " +
+                        "hazard=${dispatched?.let { "${it.type}/${it.zone}" } ?: "none"} reason=${outcome.reason}"
+                )
+            }
 
             _telemetry.value = NavigationTelemetry(
                 isRunning = true,
@@ -342,7 +413,9 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 isObstacleReal = obstacleDetector.isRealModel,
                 isAsrReady = _telemetry.value.isAsrReady,
                 hapticsSupportsPrimitives = hapticVocabulary.supportsPrimitives,
-                calibrationScale = depthEstimator.calibrator.scale
+                calibrationScale = depthEstimator.calibrator.scale,
+                suppressionReason = outcome.reason.name,
+                bypassStationaryGate = bypassStationaryGate
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Unhandled frame error (recovered without crash)", t)
@@ -410,10 +483,11 @@ class NavigationForegroundService : Service(), LifecycleOwner {
                 nv21[offset++] = u[i]
             }
             val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-            ByteArrayOutputStream().use { baos ->
+            val rawJpeg = ByteArrayOutputStream().use { baos ->
                 yuvImage.compressToJpeg(Rect(0, 0, width, height), 75, baos)
                 baos.toByteArray()
             }
+            FrameDownscaler.downscaleJpeg(rawJpeg, maxDim = 384, quality = 80)
         } catch (_: Throwable) {
             null
         }
@@ -519,10 +593,24 @@ class NavigationForegroundService : Service(), LifecycleOwner {
         @Volatile
         private var activeCalibrator: DepthCalibrator = DepthCalibrator(mode = DepthCalibrationMode.INVERSE_RELATIVE)
 
-        fun calibrateGroundPlaneFromCurrentTelemetry(defaultDisparity: Float = 0.5f): Float {
+        @Volatile
+        private var lastLowerZoneMedianRaw: Float = 0.5f
+
+        @Volatile
+        var bypassStationaryGate: Boolean = false
+            set(value) {
+                field = value
+                _telemetry.value = _telemetry.value.copy(bypassStationaryGate = value)
+            }
+
+        private fun fmtDist(v: Float?): String =
+            if (v != null && v.isFinite()) String.format("%.2f", v) else "CLR"
+
+        fun calibrateGroundPlaneFromCurrentTelemetry(defaultDisparity: Float? = null): Float {
             val pitchDeg = _telemetry.value.imuState.pitchDeg.takeIf { kotlin.math.abs(it) >= 5f } ?: -30f
+            val disp = defaultDisparity ?: lastLowerZoneMedianRaw
             val updatedScale = activeCalibrator.calibrateFromGroundPlane(
-                lowerZoneMedianDisparity = defaultDisparity,
+                lowerZoneMedianDisparity = disp,
                 pitchDeg = pitchDeg
             )
             _telemetry.value = _telemetry.value.copy(calibrationScale = updatedScale)

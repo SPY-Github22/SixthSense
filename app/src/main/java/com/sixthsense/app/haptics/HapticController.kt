@@ -8,6 +8,19 @@ import com.sixthsense.app.core.model.HazardType
 import com.sixthsense.app.core.model.ImuState
 import com.sixthsense.app.core.model.SpatialZone
 
+enum class SuppressionReason {
+    NONE,
+    NO_HAZARD,
+    OUT_OF_RANGE,
+    STATIONARY,
+    COOLDOWN
+}
+
+data class DispatchOutcome(
+    val dispatched: HazardEvent?,
+    val reason: SuppressionReason
+)
+
 /**
  * Priority-arbitrated haptic dispatcher with cooldown gating, critical preemption,
  * and stationary suppression for non-critical obstacles.
@@ -21,19 +34,22 @@ class HapticController(
     private var lastPulseTimeMs: Long = Long.MIN_VALUE
     private var lastPriority: Int = Int.MIN_VALUE
 
-    /**
-     * Evaluates a hazard event against priority, cooldown, and stationary rules.
-     * @return true if a haptic pulse was dispatched, false if suppressed or out of range.
-     */
-    fun dispatch(event: HazardEvent, imuState: ImuState): Boolean {
+    fun dispatch(event: HazardEvent, imuState: ImuState): Boolean =
+        dispatchWithOutcome(event, imuState, bypassStationaryGate = false).dispatched != null
+
+    fun dispatchWithOutcome(
+        event: HazardEvent,
+        imuState: ImuState,
+        bypassStationaryGate: Boolean = false
+    ): DispatchOutcome {
         val priority = priorityOf(event)
 
-        // Suppress non-critical obstacle alerts while stationary.
-        if (imuState.isStationary && priority < PRIORITY_HEAD_HEIGHT) {
-            return false
+        if (!bypassStationaryGate && imuState.isStationary && priority < PRIORITY_HEAD_HEIGHT) {
+            return DispatchOutcome(null, SuppressionReason.STATIONARY)
         }
 
-        val pattern = vocabulary.buildPattern(event) ?: return false
+        val pattern = vocabulary.buildPattern(event)
+            ?: return DispatchOutcome(null, SuppressionReason.OUT_OF_RANGE)
 
         val nowMs = clockMs()
         val elapsedSinceLast = if (lastPulseTimeMs == Long.MIN_VALUE) {
@@ -44,28 +60,33 @@ class HapticController(
 
         val isCriticalPreemption = priority >= PRIORITY_HEAD_HEIGHT && priority > lastPriority
         if (elapsedSinceLast < cooldownMs && !isCriticalPreemption) {
-            return false
+            return DispatchOutcome(null, SuppressionReason.COOLDOWN)
         }
 
         vibrator.vibrate(pattern.effect)
         lastPulseTimeMs = nowMs
         lastPriority = priority
-        return true
+        return DispatchOutcome(event, SuppressionReason.NONE)
     }
 
-    /**
-     * Arbitrates a batch of hazards from a single frame and dispatches the highest-priority valid event.
-     */
-    fun dispatchHighestPriority(events: List<HazardEvent>, imuState: ImuState): HazardEvent? {
+    fun dispatchHighestPriority(events: List<HazardEvent>, imuState: ImuState): HazardEvent? =
+        dispatchHighestPriorityWithOutcome(events, imuState, bypassStationaryGate = false).dispatched
+
+    fun dispatchHighestPriorityWithOutcome(
+        events: List<HazardEvent>,
+        imuState: ImuState,
+        bypassStationaryGate: Boolean = false
+    ): DispatchOutcome {
+        if (events.isEmpty()) return DispatchOutcome(null, SuppressionReason.NO_HAZARD)
         val candidate = events
             .filter { it.distanceM.isFinite() && it.distanceM <= AppConfig.MAX_ENVELOPE_METERS }
             .sortedWith(
                 compareByDescending<HazardEvent> { priorityOf(it) }
                     .thenBy { it.distanceM }
             )
-            .firstOrNull() ?: return null
+            .firstOrNull() ?: return DispatchOutcome(null, SuppressionReason.OUT_OF_RANGE)
 
-        return if (dispatch(candidate, imuState)) candidate else null
+        return dispatchWithOutcome(candidate, imuState, bypassStationaryGate)
     }
 
     fun cancel() {

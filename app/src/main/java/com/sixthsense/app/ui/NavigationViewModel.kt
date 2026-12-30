@@ -36,7 +36,8 @@ data class NavigationUiState(
     val vlmState: VlmState = VlmState.UNLOADED,
     val vlmResponseText: String = "",
     val statusAnnouncement: String = "SixthSense ready. Tap Start Navigation.",
-    val debugOverlayEnabled: Boolean = false
+    val debugOverlayEnabled: Boolean = false,
+    val speakerAudioEnabled: Boolean = true
 )
 
 /**
@@ -65,9 +66,12 @@ class NavigationViewModel(
     )
     private val sceneQueryUseCase = SceneQueryUseCase(
         lmManager = liteRtLmManager,
-        latestFrameJpegProvider = { NavigationForegroundService.latestFrameJpeg.value }
+        latestFrameJpegProvider = { NavigationForegroundService.latestFrameJpeg.value },
+        logger = { msg -> Log.i("SixthSense", msg) }
     )
-    private val ttsEngine = OfflineTtsEngine(application)
+    private val ttsEngine = OfflineTtsEngine(application).apply {
+        speakerOutputEnabled = true
+    }
 
     private val _uiState = MutableStateFlow(
         NavigationUiState(
@@ -154,6 +158,28 @@ class NavigationViewModel(
 
     fun toggleDebugOverlay() {
         _uiState.update { it.copy(debugOverlayEnabled = !it.debugOverlayEnabled) }
+    }
+
+    fun toggleSpeakerAudio() {
+        val next = !_uiState.value.speakerAudioEnabled
+        ttsEngine.speakerOutputEnabled = next
+        _uiState.update {
+            it.copy(
+                speakerAudioEnabled = next,
+                statusAnnouncement = if (next) "Audio: Speaker ON" else "Audio: Private Earpiece / BT"
+            )
+        }
+    }
+
+    fun toggleBypassStationaryGate() {
+        val next = !NavigationForegroundService.bypassStationaryGate
+        NavigationForegroundService.bypassStationaryGate = next
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(bypassStationaryGate = next),
+                statusAnnouncement = if (next) "Stationary gate bypassed (desk test)" else "Stationary gate active"
+            )
+        }
     }
 
     fun triggerHapticTest(zone: SpatialZone, type: HazardType) {

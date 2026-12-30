@@ -90,7 +90,7 @@ class RealLiteRtLmEngineFactory(
             modelPath = modelPath,
             backend = preferredBackend,
             visionBackend = visionBackend,
-            maxNumTokens = 1024,
+            maxNumTokens = 96,
             maxNumImages = 1,
             cacheDir = cacheDir
         )

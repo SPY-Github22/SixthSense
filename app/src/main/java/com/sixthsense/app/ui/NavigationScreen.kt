@@ -51,6 +51,8 @@ fun NavigationScreen(
     onToggleNavigation: () -> Unit,
     onTriggerSceneQuery: () -> Unit,
     onToggleDebugOverlay: () -> Unit,
+    onToggleSpeakerAudio: () -> Unit = {},
+    onToggleBypassStationaryGate: () -> Unit = {},
     onTriggerHapticTest: (SpatialZone, HazardType) -> Unit = { _, _ -> },
     onCalibrateGroundPlane: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -161,6 +163,31 @@ fun NavigationScreen(
             )
         }
 
+        // Audio Output Toggle (Speaker vs Private Earpiece / Bluetooth)
+        OutlinedButton(
+            onClick = onToggleSpeakerAudio,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .border(1.dp, if (state.speakerAudioEnabled) SafeGreen else AmberDim, RoundedCornerShape(12.dp))
+                .testTag("toggle_speaker_button")
+                .semantics {
+                    contentDescription = if (state.speakerAudioEnabled) {
+                        "Audio output set to speaker. Tap to switch to private earpiece."
+                    } else {
+                        "Audio output set to private earpiece or Bluetooth. Tap to switch to speaker."
+                    }
+                }
+        ) {
+            Text(
+                text = if (state.speakerAudioEnabled) "AUDIO: SPEAKER ON" else "AUDIO: PRIVATE (EAR / BT)",
+                color = if (state.speakerAudioEnabled) SafeGreen else AmberPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
         // Developer Debug Overlay Toggle (>= 64dp tap target)
         OutlinedButton(
             onClick = onToggleDebugOverlay,
@@ -189,6 +216,7 @@ fun NavigationScreen(
         if (state.debugOverlayEnabled) {
             DebugTelemetryOverlay(
                 state = state,
+                onToggleBypassStationaryGate = onToggleBypassStationaryGate,
                 onTriggerHapticTest = onTriggerHapticTest,
                 onCalibrateGroundPlane = onCalibrateGroundPlane
             )
@@ -199,6 +227,7 @@ fun NavigationScreen(
 @Composable
 private fun DebugTelemetryOverlay(
     state: NavigationUiState,
+    onToggleBypassStationaryGate: () -> Unit,
     onTriggerHapticTest: (SpatialZone, HazardType) -> Unit,
     onCalibrateGroundPlane: () -> Unit
 ) {
@@ -281,6 +310,38 @@ private fun DebugTelemetryOverlay(
                 },
                 color = AmberDim,
                 fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "Suppression: ${telemetry.suppressionReason} | BypassStat: ${if (telemetry.bypassStationaryGate) "ON" else "OFF"}",
+                color = AmberPrimary,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        // Bypass Stationary Gate Toggle (desk testing)
+        OutlinedButton(
+            onClick = onToggleBypassStationaryGate,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .border(1.dp, if (telemetry.bypassStationaryGate) SafeGreen else AmberDim, RoundedCornerShape(8.dp))
+                .testTag("bypass_stationary_button")
+                .semantics {
+                    contentDescription = if (telemetry.bypassStationaryGate) {
+                        "Disable bypass stationary gate"
+                    } else {
+                        "Bypass stationary gate for desk haptic testing"
+                    }
+                }
+        ) {
+            Text(
+                text = if (telemetry.bypassStationaryGate) "BYPASS STATIONARY GATE: ON" else "BYPASS STATIONARY GATE: OFF",
+                color = if (telemetry.bypassStationaryGate) SafeGreen else AmberPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace
             )
         }
